@@ -1,0 +1,133 @@
+# Architecture
+
+Tomato AI Platform is five small services around two stores. One of them, the gateway, is on the path of every LLM request. The others exist so the gateway never has to wait for them.
+
+> **This is the design the code is being built to.** Only the gateway skeleton exists so far (see the README's feature status). Sections are corrected as each part lands, and measured numbers are added only once the code that produces them is in the repository.
+
+## Diagram
+
+```mermaid
+flowchart LR
+    subgraph callers [Callers]
+        app[Product team apps<br/>OpenAI SDK]
+        agent[Refund agent<br/>reference app]
+        admin[Admin in a browser]
+    end
+
+    subgraph dp [Data plane · hot path]
+        gw[Gateway<br/>auth · limits · guardrails<br/>routing · cache · fallback]
+    end
+
+    subgraph cp [Control plane · off the hot path]
+        control[Control plane<br/>admin API · UI]
+        tracer[Trace worker]
+        evals[Eval runner]
+    end
+
+    redis[(Redis / Valkey<br/>rate limits · budgets<br/>exact cache · trace stream)]
+    pg[(Postgres + pgvector<br/>config · prompts · evals<br/>traces · semantic cache)]
+    p1[LLM provider A]
+    p2[LLM provider B]
+
+    app -->|/v1/chat/completions| gw
+    agent -->|/v1/chat/completions| gw
+    admin --> control
+    gw --> p1
+    gw --> p2
+    gw <--> redis
+    gw -->|config on cache miss<br/>vector search| pg
+    gw -->|XADD trace| redis
+    redis -->|consumer group| tracer
+    tracer -->|batched inserts| pg
+    control <--> pg
+    control -->|live spend| redis
+    evals -->|claim jobs, store results| pg
+    evals -->|eval requests| gw
+```
+
+## The hot path
+
+`POST /v1/chat/completions`, in order:
+
+| Step | Store touched | Fails how |
+| --- | --- | --- |
+| 1. Authenticate (short in-memory cache) | Postgres on a miss | 401 |
+| 2. Rate limit and budget, in one atomic script | Redis | 429. If Redis is down: allow (fail open) |
+| 3. Prompt registry lookup (short cache) | Postgres on a miss | 404 / 400 |
+| 4. PII redaction | none | cannot fail |
+| 5. Blocked topics | Redis verdict cache | 400 |
+| 6. Route: policy → ordered candidates | none | 503 if no provider is configured |
+| 7. Cache: exact match, then semantic | Redis, Postgres | any failure is a cache miss |
+| 8. Provider call: retry, fallback, circuit breaker | provider | 503 when every candidate failed |
+| 9. JSON-schema validation, one repair call | provider | 422 |
+| 10. Record usage | Redis | logged in the trace regardless |
+| **Response ends. The hot path ends here.** | | |
+| 11. Publish trace, write cache entry | Redis, Postgres | dropped silently |
+
+The rule used to draw the line: **money is synchronous, telemetry is asynchronous.** Anything that decides whether a team may spend, or how much it spent, happens before the response ends. Anything that only describes the request happens after.
+
+For streams, the HTTP response is not started until a provider has produced its first chunk. Until that moment a fallback is invisible to the caller. After it, a failure can only be reported as an error event inside the stream.
+
+## Data model
+
+Planned tables. The definitions will live in [schema.sql](tomato/schema.sql), which today only enables pgvector.
+
+| Table | Purpose | Key points |
+| --- | --- | --- |
+| `teams` | One row per product team | Budgets, blocked topics, default policy, cache settings |
+| `api_keys` | Keys per team | Stores `sha256(key)` only. Per-key RPM. Revocable |
+| `routes` | Per-route policy inside a team | `(team_id, name) → policy` |
+| `prompts`, `prompt_versions` | Prompt registry | Versions are immutable. `prompts.live_version` is the promote switch |
+| `eval_datasets`, `eval_items` | Eval inputs and expected answers | |
+| `eval_runs`, `eval_results` | The job queue and the result grid | Claimed with `FOR UPDATE SKIP LOCKED` |
+| `traces` | One row per request | Primary key is the completion id the caller received. Redacted request and response |
+| `semantic_cache` | Cached answers with embeddings | Partitioned logically by team |
+| `orders`, `refunds` | Mock data for the refund agent | `refunds.order_id` is UNIQUE, which makes refunds idempotent |
+
+Planned Redis keys, all under one prefix (see `kv.k`):
+
+| Key | Type | Purpose |
+| --- | --- | --- |
+| `rl:{key_id}` | sorted set | Sliding 60 s window of request timestamps |
+| `spend:{team}:{YYYYMM}`, `tokens:{team}:{YYYYMM}` | number | Monthly budget counters |
+| `cache:{team}:{hash}` | string, TTL | Exact-match cache tier |
+| `traces` | stream | The trace queue, capped in length |
+
+## Trade-offs
+
+Each row is a decision that could reasonably have gone the other way.
+
+| Decision | Chosen | Gave up | Why |
+| --- | --- | --- | --- |
+| Language | Python with FastAPI, fully async | Raw throughput per core (Go would be faster) | The gateway's time is spent waiting on providers, not computing. Official provider SDKs and one language across all five services |
+| Stores | Postgres and Redis only | Specialised stores (ClickHouse for traces, a dedicated vector database) | Two things to run, deploy and reason about. Each can be swapped later behind the code that owns it |
+| Schema migrations | One idempotent `schema.sql` applied at startup under an advisory lock | Versioned, reversible migrations | No migration tool to operate during a five-day build; every service can start in any order |
+| Queries | Plain SQL through asyncpg, no ORM | Model classes and query building | The hot path runs a handful of known queries; seeing the SQL makes their cost obvious |
+| Internal request format | OpenAI's format everywhere; adapters translate at the edge | Provider-specific features | One dialect keeps the pipeline simple; callers already speak it |
+| Circuit breaker state | In process memory | Fleet-wide detection: each replica learns of an outage separately | No network call on the hot path |
+| Config freshness | Short in-memory cache of key and team config | Instant revocation and budget changes | Zero SQL per request in steady state |
+| Rate limiter | Sliding-window log (sorted set) | Memory: one entry per request per minute | Exact, no burst at window edges, simple to explain |
+| Redis down | Fail open on limits | Limits are unenforced during a Redis outage | An outage of the limiter should not be an outage of every team |
+| Trace delivery | At-least-once queue + idempotent insert | Traces are dropped if the worker is down long enough to fill the stream cap | The gateway must never block on, or fail because of, telemetry |
+| Trace store | Postgres | Query speed at very large volume | One database to run; fine at this scale; swap later behind the same queue |
+| Eval job queue | A Postgres table, polled | Sub-second pickup | No extra moving part; `SKIP LOCKED` makes it safe |
+| Structured output | Prompt instruction + validate + one repair | Providers' native constrained decoding | Works identically on every provider |
+| Health endpoints | `/healthz` for liveness, `/readyz` for both stores | One endpoint | A restart does not fix a database outage, so the orchestrator must tell "process dead" from "dependency down" |
+
+## Failure behaviour
+
+The behaviour the design aims for:
+
+| What fails | What callers see |
+| --- | --- |
+| One provider (errors, timeouts, 429s) | Nothing. Retried, then served by another provider |
+| Every provider | 503 listing what was tried |
+| Redis | Requests still served. Rate limits and budgets unenforced, exact cache off, traces lost |
+| Postgres | Requests from keys already cached are served briefly, then fail on key lookup. Semantic cache becomes a miss |
+| Control plane | Nothing. Admin UI is down; traffic is unaffected |
+| Trace worker | Nothing. Traces queue in Redis and are written when it returns |
+| Eval runner | Nothing. Runs stay queued |
+
+## Scaling
+
+The gateway is stateless apart from the breaker state, so it scales by adding processes or replicas. What breaks first at 10× traffic will be written here once there is a load test to measure it with.
