@@ -1,0 +1,24 @@
+[project]
+name = "tomato-ai-platform"
+version = "0.1.0"
+description = "Tomato's internal AI platform: an OpenAI-compatible LLM gateway with routing, guardrails, budgets, caching, evals and tracing."
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.32",
+    "asyncpg>=0.30",
+    "redis>=5.2",
+]
+
+[dependency-groups]
+dev = ["pytest>=8", "pytest-asyncio>=0.25", "httpx>=0.27"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "session"
+asyncio_default_test_loop_scope = "session"
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.uv]
+package = false
