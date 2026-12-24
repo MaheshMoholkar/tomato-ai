@@ -1,0 +1,26 @@
+# Local infrastructure. The services themselves run with uv for now.
+#   docker compose up -d --wait
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_USER: tomato
+      POSTGRES_PASSWORD: tomato
+      POSTGRES_DB: tomato
+    ports: ["5433:5432"]
+    volumes: ["pgdata:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tomato"]
+      interval: 3s
+      retries: 20
+
+  valkey:
+    image: valkey/valkey:8
+    ports: ["6380:6379"]
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 3s
+      retries: 20
+
+volumes:
+  pgdata:

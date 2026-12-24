@@ -27,6 +27,7 @@ venv/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+*.egg-info/
 
 # Go
 bin/
@@ -34,6 +35,7 @@ bin/
 *.out
 
 # Local data
+.logs/
 *.sqlite
 *.db
 data/
