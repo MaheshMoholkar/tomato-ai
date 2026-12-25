@@ -2,7 +2,7 @@
 
 Tomato AI Platform is five small services around two stores. One of them, the gateway, is on the path of every LLM request. The others exist so the gateway never has to wait for them.
 
-> **This is the design the code is being built to.** Only the gateway skeleton exists so far (see the README's feature status). Sections are corrected as each part lands, and measured numbers are added only once the code that produces them is in the repository.
+> **This is the design the code is being built to.** So far the gateway serves chat completions through one chosen provider: steps 1, 6 (cheapest model only) and 8 (no retry or fallback yet) of the hot path below. The README's feature status has the detail. Sections are corrected as each part lands, and measured numbers are added only once the code that produces them is in the repository.
 
 ## Diagram
 
@@ -70,7 +70,7 @@ For streams, the HTTP response is not started until a provider has produced its 
 
 ## Data model
 
-Planned tables. The definitions will live in [schema.sql](tomato/schema.sql), which today only enables pgvector.
+The definitions live in [schema.sql](tomato/schema.sql). `teams`, `api_keys` and `routes` exist today; the rest are planned.
 
 | Table | Purpose | Key points |
 | --- | --- | --- |
@@ -104,6 +104,9 @@ Each row is a decision that could reasonably have gone the other way.
 | Schema migrations | One idempotent `schema.sql` applied at startup under an advisory lock | Versioned, reversible migrations | No migration tool to operate during a five-day build; every service can start in any order |
 | Queries | Plain SQL through asyncpg, no ORM | Model classes and query building | The hot path runs a handful of known queries; seeing the SQL makes their cost obvious |
 | Internal request format | OpenAI's format everywhere; adapters translate at the edge | Provider-specific features | One dialect keeps the pipeline simple; callers already speak it |
+| API key storage | `sha256(key)` only, with a short prefix kept for display | Showing a key again after it is created | A database leak does not leak usable keys. SHA-256 rather than bcrypt because keys are long random strings, so there is nothing to brute-force, and the lookup is on the hot path |
+| Provider SDK retries | Turned off (`max_retries=0`) | The SDKs' built-in retry behaviour | Retries, backoff and fallback are the gateway's decision; a hidden retry would double the caller's wait and blur the failure counts |
+| Streaming start | Hold the response until the first chunk with content | A few milliseconds before the first byte | A provider that fails at the start is still an ordinary HTTP error, not a broken 200 |
 | Circuit breaker state | In process memory | Fleet-wide detection: each replica learns of an outage separately | No network call on the hot path |
 | Config freshness | Short in-memory cache of key and team config | Instant revocation and budget changes | Zero SQL per request in steady state |
 | Rate limiter | Sliding-window log (sorted set) | Memory: one entry per request per minute | Exact, no burst at window edges, simple to explain |
