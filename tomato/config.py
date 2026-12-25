@@ -24,10 +24,44 @@ def _load_dotenv(path: str = ".env") -> None:
 _load_dotenv()
 
 
+def _flag(name: str, default: bool = False) -> bool:
+    return os.environ.get(name, str(default)).lower() in ("1", "true", "yes", "on")
+
+
 class Settings:
+    # --- infrastructure ---
     database_url = os.environ.get("DATABASE_URL", "postgresql://tomato:tomato@localhost:5433/tomato")
     redis_url = os.environ.get("REDIS_URL", "redis://localhost:6380/0")
     redis_key_prefix = os.environ.get("REDIS_KEY_PREFIX", "tomato:")
+
+    # --- providers (a provider is enabled when its key is present) ---
+    openai_api_key = os.environ.get("OPENAI_API_KEY", "")
+    anthropic_api_key = os.environ.get("ANTHROPIC_API_KEY", "")
+    openrouter_api_key = os.environ.get("OPENROUTER_API_KEY", "")
+    # Explicit base URLs: we never inherit OPENAI_BASE_URL / ANTHROPIC_BASE_URL
+    # from the shell, because dev machines often point those at a proxy.
+    openai_base_url = os.environ.get("TOMATO_OPENAI_BASE_URL", "https://api.openai.com/v1")
+    anthropic_base_url = os.environ.get("TOMATO_ANTHROPIC_BASE_URL", "https://api.anthropic.com")
+    openrouter_base_url = os.environ.get("TOMATO_OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")
+    enable_mock_provider = _flag("ENABLE_MOCK_PROVIDER")
+    mock_latency_ms = int(os.environ.get("MOCK_LATENCY_MS", "20"))          # delay before the first token
+    mock_token_delay_ms = int(os.environ.get("MOCK_TOKEN_DELAY_MS", "0"))   # delay between streamed tokens
+    models_file = os.environ.get("MODELS_FILE", "config/models.json")
+    usd_inr = float(os.environ.get("USD_INR", "85"))
+    provider_timeout_s = float(os.environ.get("PROVIDER_TIMEOUT_S", "45"))
+    first_chunk_timeout_s = float(os.environ.get("FIRST_CHUNK_TIMEOUT_S", "20"))
+    default_max_tokens = int(os.environ.get("DEFAULT_MAX_TOKENS", "4096"))
+
+    # --- gateway ---
+    auth_cache_ttl_s = float(os.environ.get("AUTH_CACHE_TTL_S", "5"))
+    max_body_bytes = int(os.environ.get("MAX_BODY_BYTES", str(2 * 1024 * 1024)))
+
+    # --- the brief's test hooks ---
+    enable_eval_hooks = _flag("ENABLE_EVAL_HOOKS")
+    # Teams created through the unauthenticated eval hook get this budget when they ask for none,
+    # so a stranger who finds the hook cannot spend without limit.
+    eval_team_default_budget_inr = float(os.environ.get("EVAL_TEAM_DEFAULT_BUDGET_INR", "50"))
+    eval_hook_teams_per_minute = int(os.environ.get("EVAL_HOOK_TEAMS_PER_MINUTE", "300"))  # per client IP
 
 
 settings = Settings()
