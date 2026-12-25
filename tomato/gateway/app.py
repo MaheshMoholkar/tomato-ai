@@ -10,7 +10,10 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from tomato import db, kv
+from tomato.config import settings
+from tomato.gateway import chat, hooks
 from tomato.gateway.errors import GatewayError, envelope, gateway_error_handler
+from tomato.gateway.providers import load_providers
 
 _HTTP_CODES = {404: "not_found", 405: "method_not_allowed"}
 
@@ -18,6 +21,7 @@ _HTTP_CODES = {404: "not_found", 405: "method_not_allowed"}
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await db.init_db(min_size=2, max_size=20)
+    load_providers()
     yield
     await kv.close_kv()
     await db.close_db()
@@ -25,6 +29,9 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="Tomato AI Gateway", lifespan=lifespan, redoc_url=None)
 app.add_exception_handler(GatewayError, gateway_error_handler)
+app.include_router(chat.router)
+if settings.enable_eval_hooks:
+    app.include_router(hooks.router)
 
 
 @app.exception_handler(StarletteHTTPException)
