@@ -8,6 +8,8 @@ dependencies = [
     "uvicorn[standard]>=0.32",
     "asyncpg>=0.30",
     "redis>=5.2",
+    "openai>=1.60",
+    "anthropic>=0.50",
 ]
 
 [dependency-groups]

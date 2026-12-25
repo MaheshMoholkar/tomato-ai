@@ -1,0 +1,135 @@
+{
+  "_comment": "The model catalog. Prices are USD per 1M tokens. quality is a 1-5 rank we assign. latency_ms is a starting guess that live measurements replace. params are merged into every upstream request; drop lists client params the model rejects.",
+  "models": [
+    {
+      "id": "gpt-6-luna",
+      "provider": "openai",
+      "tier": "small",
+      "input_usd": 0.1,
+      "output_usd": 0.5,
+      "quality": 2,
+      "latency_ms": 600,
+      "params": {
+        "reasoning_effort": "none"
+      },
+      "drop": [
+        "temperature",
+        "top_p"
+      ]
+    },
+    {
+      "id": "gpt-6.2-sol",
+      "provider": "openai",
+      "tier": "large",
+      "input_usd": 2.0,
+      "output_usd": 10.0,
+      "quality": 4,
+      "latency_ms": 1200,
+      "params": {
+        "reasoning_effort": "low"
+      },
+      "drop": [
+        "temperature",
+        "top_p"
+      ]
+    },
+    {
+      "id": "openai/gpt-6-luna",
+      "provider": "openrouter",
+      "tier": "small",
+      "input_usd": 0.1,
+      "output_usd": 0.5,
+      "quality": 2,
+      "latency_ms": 700,
+      "params": {
+        "extra_body": {
+          "reasoning": {
+            "effort": "none"
+          }
+        }
+      },
+      "drop": [
+        "temperature",
+        "top_p"
+      ]
+    },
+    {
+      "id": "openai/gpt-6.2-sol",
+      "provider": "openrouter",
+      "tier": "large",
+      "input_usd": 2.0,
+      "output_usd": 10.0,
+      "quality": 4,
+      "latency_ms": 1300,
+      "params": {
+        "extra_body": {
+          "reasoning": {
+            "effort": "low"
+          }
+        }
+      },
+      "drop": [
+        "temperature",
+        "top_p"
+      ]
+    },
+    {
+      "id": "claude-haiku-5-5",
+      "provider": "anthropic",
+      "tier": "small",
+      "input_usd": 0.1,
+      "output_usd": 0.5,
+      "quality": 3,
+      "latency_ms": 500,
+      "params": {
+        "thinking": {
+          "type": "disabled"
+        }
+      },
+      "drop": [
+        "temperature",
+        "top_p"
+      ]
+    },
+    {
+      "id": "claude-sonnet-5",
+      "provider": "anthropic",
+      "tier": "large",
+      "input_usd": 2.0,
+      "output_usd": 10.0,
+      "quality": 5,
+      "latency_ms": 1100,
+      "params": {
+        "thinking": {
+          "type": "disabled"
+        }
+      },
+      "drop": [
+        "temperature",
+        "top_p"
+      ]
+    },
+    {
+      "id": "mock-small",
+      "provider": "mock-a",
+      "tier": "small",
+      "input_usd": 0.1,
+      "output_usd": 0.4,
+      "quality": 1,
+      "latency_ms": 20,
+      "params": {},
+      "drop": []
+    },
+    {
+      "id": "mock-large",
+      "provider": "mock-b",
+      "tier": "large",
+      "input_usd": 1.0,
+      "output_usd": 4.0,
+      "quality": 2,
+      "latency_ms": 30,
+      "params": {},
+      "drop": []
+    }
+  ]
+}
