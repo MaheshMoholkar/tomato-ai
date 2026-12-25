@@ -8,7 +8,7 @@ import os
 os.environ.update({
     "ENABLE_MOCK_PROVIDER": "1", "ENABLE_EVAL_HOOKS": "1", "MOCK_LATENCY_MS": "1",
     "OPENAI_API_KEY": "", "ANTHROPIC_API_KEY": "", "OPENROUTER_API_KEY": "",      # never call real providers from tests
-    "REDIS_KEY_PREFIX": "tomatotest:", "AUTH_CACHE_TTL_S": "0",
+    "REDIS_KEY_PREFIX": "tomatotest:", "AUTH_CACHE_TTL_S": "0", "BACKOFF_BASE_S": "0.001",
 })
 DEV_DB = os.environ.get("DATABASE_URL", "postgresql://tomato:tomato@localhost:5433/tomato")
 os.environ["DATABASE_URL"] = DEV_DB.rsplit("/", 1)[0] + "/tomato_test"
@@ -18,6 +18,7 @@ import httpx
 import pytest_asyncio
 
 from tomato import auth
+from tomato.gateway import breaker, router
 from tomato.gateway.app import app
 from tomato.gateway.providers import PROVIDERS
 
@@ -36,6 +37,8 @@ async def client():
 
 @pytest_asyncio.fixture(autouse=True)
 async def clean_state():
+    breaker.reset_all()
+    router._latency_ms.clear()
     auth.forget_cache()
     for provider in PROVIDERS.values():
         provider.fail_status = 0

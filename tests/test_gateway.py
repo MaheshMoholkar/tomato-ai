@@ -2,6 +2,8 @@
 import json
 
 from tomato import auth, db
+from tomato.config import settings
+from tomato.gateway.breaker import breaker_for
 from tomato.gateway.providers import PROVIDERS
 
 from conftest import ask
@@ -81,7 +83,7 @@ async def test_unknown_model_name_is_routed_not_rejected(client, team):
     headers = await team()
     for name in ("auto", "some-model-we-never-heard-of", None):
         reply = await client.post(URL, json=ask("x", model=name), headers=headers)
-        assert reply.status_code == 200 and reply.headers["x-tomato-model"] == "mock-small"  # the cheapest
+        assert reply.status_code == 200 and reply.headers["x-tomato-model"] == "mock-small"  # the team's policy: cheapest
 
 
 async def test_malformed_bodies_are_400s(client, team):
@@ -91,21 +93,133 @@ async def test_malformed_bodies_are_400s(client, team):
         assert reply.status_code == 400 and reply.json()["error"]["type"] == "invalid_request_error", raw
 
 
-async def test_provider_failure_is_a_502_and_a_rejection_is_the_callers_4xx(client, team):
-    headers = await team()
-    for stream in (False, True):
-        PROVIDERS["mock-a"].fail_status = 503
-        reply = await client.post(URL, json=ask("down", stream=stream), headers=headers)
-        assert reply.status_code == 502 and reply.json()["error"]["code"] == "provider_error"
-        PROVIDERS["mock-a"].fail_status = 400
-        reply = await client.post(URL, json=ask("bad", stream=stream), headers=headers)
-        assert reply.status_code == 400 and reply.json()["error"]["code"] == "upstream_rejected"
-
-
 async def test_models_endpoint_lists_auto_and_needs_a_key(client, team):
     assert (await client.get("/v1/models")).status_code == 401
     ids = [m["id"] for m in (await client.get("/v1/models", headers=await team())).json()["data"]]
     assert ids[0] == "auto" and {"mock-small", "mock-large"} <= set(ids)
+
+# ------------------------------------------------- M2 routing/resilience
+async def test_policy_can_be_chosen_by_model_name_or_header(client, team):
+    headers = await team()
+    assert (await client.post(URL, json=ask("a", model="cheapest"), headers=headers)).headers["x-tomato-model"] == "mock-small"
+    assert (await client.post(URL, json=ask("b", model="best-quality"), headers=headers)).headers["x-tomato-model"] == "mock-large"
+    reply = await client.post(URL, json=ask("c"), headers={**headers, "X-Tomato-Policy": "quality"})
+    assert reply.headers["x-tomato-model"] == "mock-large" and reply.json()["x_tomato"]["policy"] == "quality"
+
+
+async def test_policy_comes_from_the_named_route_then_the_team_default(client, team):
+    headers = await team()
+    context = await auth.lookup(headers["Authorization"].removeprefix("Bearer "))
+    await db.pool().execute("UPDATE teams SET default_policy = 'quality' WHERE id = $1::uuid", context.team_id)
+    await db.pool().execute("INSERT INTO routes (team_id, name, policy) VALUES ($1::uuid, 'summaries', 'cheapest')", context.team_id)
+    auth.forget_cache()
+
+    default = await client.post(URL, json=ask("on the default route"), headers=headers)
+    assert default.headers["x-tomato-policy"] == "quality" and default.headers["x-tomato-model"] == "mock-large"
+    named = await client.post(URL, json=ask("on a named route"), headers={**headers, "X-Tomato-Route": "summaries"})
+    assert named.headers["x-tomato-policy"] == "cheapest" and named.headers["x-tomato-model"] == "mock-small"
+    assert named.json()["x_tomato"]["route"] == "summaries"
+
+
+async def test_chaos_header_fails_over_for_both_providers(client, team):
+    headers = await team()
+    for failed, expected in (("mock-a", "mock-b"), ("mock-b", "mock-a")):
+        for stream in (False, True):
+            reply = await client.post(URL, json=ask("survive chaos", stream=stream),
+                                      headers={**headers, "X-Tomato-Chaos": f"fail-provider={failed}"})
+            assert reply.status_code == 200
+            assert reply.headers["x-tomato-provider"] == expected
+
+
+async def test_chaos_header_is_ignored_when_the_hooks_are_off(client, team, monkeypatch):
+    monkeypatch.setattr(settings, "enable_eval_hooks", False)
+    reply = await client.post(URL, json=ask("no chaos here"), headers={**await team(), "X-Tomato-Chaos": "fail-provider=mock-a"})
+    assert reply.status_code == 200 and reply.headers["x-tomato-provider"] == "mock-a"
+
+
+async def test_fallback_on_real_provider_errors(client, team):
+    headers = await team()
+    for status in (429, 500, 503):
+        PROVIDERS["mock-a"].fail_status = status
+        reply = await client.post(URL, json=ask(f"fail with {status}"), headers=headers)
+        assert reply.status_code == 200 and reply.headers["x-tomato-provider"] == "mock-b"
+        assert reply.headers["x-tomato-fallback"] == "true"
+
+
+async def test_same_provider_retry_is_not_reported_as_fallback(client, team):
+    headers = await team()
+    reply = await client.post(URL, json=ask("plain request"), headers=headers)
+    assert reply.headers["x-tomato-fallback"] == "false" and reply.headers["x-tomato-attempts"] == "mock-a:200"
+    chaos = await client.post(URL, json=ask("chaos request"), headers={**headers, "X-Tomato-Chaos": "fail-provider=mock-a"})
+    assert chaos.headers["x-tomato-fallback"] == "true"
+
+
+async def test_caller_mistakes_are_not_retried_elsewhere(client, team):
+    headers = await team()
+    for stream in (False, True):
+        PROVIDERS["mock-a"].fail_status = 400
+        before = PROVIDERS["mock-b"].calls
+        reply = await client.post(URL, json=ask("bad request", stream=stream), headers=headers)
+        assert reply.status_code == 400 and reply.json()["error"]["code"] == "upstream_rejected"
+        assert PROVIDERS["mock-b"].calls == before
+    assert breaker_for("mock-a").snapshot()["recent_failures"] == 0   # the caller's mistake is not the provider's fault
+
+
+async def test_all_providers_down_is_a_clean_503(client, team):
+    reply = await client.post(URL, json=ask("nobody home"),
+                              headers={**await team(), "X-Tomato-Chaos": "fail-provider=mock-a,mock-b"})
+    assert reply.status_code == 503 and reply.json()["error"]["code"] == "all_providers_failed"
+
+
+async def test_a_failed_provider_is_not_tried_again_with_its_other_model(client, team):
+    reply = await client.post(URL, json=ask("both down"), headers={**await team(), "X-Tomato-Chaos": "fail-provider=mock-a,mock-b"})
+    assert reply.status_code == 503
+    assert reply.headers["x-tomato-attempts"] == "mock-a:503,mock-a:503,mock-b:503,mock-b:503"   # each provider once (try + retry)
+
+
+async def test_no_fallback_header_pins_the_first_choice(client, team):
+    PROVIDERS["mock-a"].fail_status = 503
+    before = PROVIDERS["mock-b"].calls
+    reply = await client.post(URL, json=ask("pinned"), headers={**await team(), "X-Tomato-No-Fallback": "1"})
+    assert reply.status_code == 503 and PROVIDERS["mock-b"].calls == before
+
+
+async def test_timeouts_fall_back_without_retrying_the_same_provider(client, team, monkeypatch):
+    monkeypatch.setattr(settings, "provider_timeout_s", 0.05)
+    reply = await client.post(URL, json=ask("slow [mock:sleep=400]", model="mock-small"), headers=await team())
+    assert reply.status_code == 503          # the directive makes every mock slow, so all time out...
+    assert reply.headers["x-tomato-attempts"] == "mock-a:0,mock-b:0"   # ...but each was waited on only once
+
+
+async def test_circuit_breaker_opens_and_skips_the_dead_provider(client, team):
+    headers = await team()
+    PROVIDERS["mock-a"].fail_status = 503
+    for i in range(4):
+        await client.post(URL, json=ask(f"trip the breaker {i}"), headers=headers)
+    assert breaker_for("mock-a").state == "open"
+    calls = PROVIDERS["mock-a"].calls
+    reply = await client.post(URL, json=ask("after the breaker opened"), headers=headers)
+    assert reply.status_code == 200 and PROVIDERS["mock-a"].calls == calls   # not even tried
+    assert "mock-a:skipped" in reply.headers["x-tomato-attempts"]
+    assert (await client.get("/api/status")).json()["providers"]["mock-a"]["state"] == "open"
+
+
+async def test_open_breaker_is_probed_when_it_is_the_only_option(client, team):
+    headers = await team()
+    PROVIDERS["mock-a"].fail_status = 503
+    for i in range(4):
+        await client.post(URL, json=ask(f"open it {i}"), headers=headers)
+    PROVIDERS["mock-a"].fail_status = 0   # mock-a has recovered, but its breaker is still open
+    reply = await client.post(URL, json=ask("only a left"), headers={**headers, "X-Tomato-Chaos": "fail-provider=mock-b"})
+    assert reply.status_code == 200 and reply.headers["x-tomato-provider"] == "mock-a"
+    assert breaker_for("mock-a").state == "closed"   # the probe succeeded
+
+
+async def test_stream_falls_back_when_a_provider_dies_after_its_opening_event(client, team):
+    reply = await client.post(URL, json=ask("survive [mock:die-a]", stream=True), headers=await team())
+    assert reply.status_code == 200 and reply.headers["x-tomato-provider"] == "mock-b"
+    text = "".join(json.loads(e)["choices"][0]["delta"].get("content") or "" for e in sse_events(reply.text)[:-1])
+    assert text.startswith("[mock-b]") and "error" not in reply.text
 
 
 # ------------------------------------------------------ keys and teams

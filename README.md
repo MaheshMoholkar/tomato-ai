@@ -2,7 +2,7 @@
 
 An internal LLM gateway for a company where many product teams call several LLM providers directly. One OpenAI-compatible API in front of the providers, with routing, fallbacks, caching, guardrails, budgets, a prompt registry, evals and tracing, plus a reference refund-resolution agent that runs on it.
 
-> **Status: work in progress.** M1 (the gateway API) is built and tested on mock providers; the other requirements are not started. See [Feature status](#feature-status) for exactly what has been run and how. The design is in [ARCHITECTURE.md](ARCHITECTURE.md).
+> **Status: work in progress.** M1 (the gateway API) and M2 (routing and resilience) are built and tested on mock providers; the other requirements are not started. See [Feature status](#feature-status) for exactly what has been run and how. The design is in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## The problem
 
@@ -17,7 +17,7 @@ An internal LLM gateway for a company where many product teams call several LLM 
 
 | Service | Role | Status |
 | --- | --- | --- |
-| Gateway (data plane) | OpenAI-compatible API, streaming and tool calls, on the hot path | M1 built |
+| Gateway (data plane) | OpenAI-compatible API, streaming and tool calls, on the hot path | M1 and M2 built |
 | Control plane + admin UI | Teams, API keys, budgets, routing policies, prompt registry | Not started |
 | Trace worker | Gateway → queue → trace store, never blocks a request | Not started |
 | Eval runner | Background jobs comparing prompt versions and models | Not started |
@@ -64,6 +64,38 @@ uv run pytest -q
 
 Tests use the Postgres and Valkey from `docker-compose.yml`, in a separate `tomato_test` database and key prefix, so they never touch development data. The mock providers stand in for the real ones, so the suite needs no API keys and costs nothing. One file drives the gateway through the official OpenAI Python SDK. The same suite runs in CI on every push.
 
+## Routing and resilience
+
+A caller names a policy, not a provider. The policy comes from, most specific first: the `X-Tomato-Policy` header, a policy name used as the model (`"model": "fastest"`), the policy of the route named in `X-Tomato-Route`, then the team's default. The three policies are `cheapest`, `fastest` (by measured latency) and `quality`.
+
+The router turns the policy into an ordered list of models. The first is the choice; the rest are the fallback chain, ordered so the next candidate is on a different provider.
+
+| What happens upstream | What the gateway does |
+| --- | --- |
+| 5xx or a dropped connection | One retry on the same provider after a jittered backoff, then the next provider |
+| 429 or a timeout | No retry on that provider; straight to the next one |
+| A 4xx the caller caused | Returned to the caller. No retry, no fallback, no mark against the provider |
+| 5 failures within 30 s | That provider's circuit breaker opens and it is skipped for 20 s, then probed with one request |
+| Every candidate failed | 503 `all_providers_failed`, listing what was tried |
+
+Every response says what happened:
+
+| Header | Meaning |
+| --- | --- |
+| `X-Tomato-Provider`, `X-Tomato-Model` | Who served the request |
+| `X-Tomato-Policy` | The policy that was applied |
+| `X-Tomato-Fallback` | `true` when more than one provider was tried |
+| `X-Tomato-Attempts` | Every attempt in order, for example `anthropic:503,anthropic:503,openrouter:200`; `skipped` marks an open breaker |
+
+`GET /api/status` shows each provider's breaker state and the measured latency per model. `X-Tomato-No-Fallback: 1` pins a request to its first choice.
+
+```bash
+# The same call with its provider failed. Look for: still 200, x-tomato-fallback: true
+curl -s -D - localhost:8080/v1/chat/completions -H "Authorization: Bearer $KEY" \
+  -H 'Content-Type: application/json' -H 'X-Tomato-Chaos: fail-provider=mock-a' \
+  -d '{"model":"auto","messages":[{"role":"user","content":"Say hello in five words."}]}'
+```
+
 ## Fixed contracts
 
 The brief's automated tests call these, so they must be kept exactly.
@@ -75,15 +107,15 @@ The brief's automated tests call these, so they must be kept exactly.
 | `POST /api/eval/team` with optional `{"rpm", "budget_inr", "blocked_topics"}` creates a team with one key and returns `{"api_key"}` | Built. The three options are stored; enforcing them is M3 and M5 |
 | `GET /api/eval/providers` returns `{"providers": ["<name>", ...]}`, the names the chaos header accepts | Built |
 | The eval hooks are enabled by an environment flag on the deployment (`ENABLE_EVAL_HOOKS`) | Built |
-| An unknown model name (for example `"model": "auto"`) routes by the team's policy | Partly: it is routed to the cheapest available model. Per-team policy is M2 |
-| Header `X-Tomato-Chaos: fail-provider=<name>` makes the gateway treat that provider as failing for that request; the request must still succeed | Not started (M2) |
+| An unknown model name (for example `"model": "auto"`) routes by the team's policy | Built |
+| Header `X-Tomato-Chaos: fail-provider=<name>` makes the gateway treat that provider as failing for that request; the request must still succeed | Built. Honoured only while the eval hooks are enabled |
 
 ## Feature status
 
 | ID | Feature | Status |
 | --- | --- | --- |
 | M1 | Gateway: chat completions, SSE streaming, tool calls, 2+ providers, per-team API keys | Built. Passes its tests on the mock providers, including through the OpenAI SDK. Adapters for Anthropic and OpenAI-compatible APIs are written; not yet run against real providers from this repository |
-| M2 | Routing and resilience: per-route policy, fallback on 429/5xx/timeout, retries, backoff, circuit breaker | Not started |
+| M2 | Routing and resilience: per-route policy, fallback on 429/5xx/timeout, retries, backoff, circuit breaker | Built. Passes its tests on the mock providers: policies, the chaos header both ways, fallback on 429/500/503 and timeouts, breaker opening, skipping and probing. Not yet run against real providers from this repository |
 | M3 | Budgets and rate limits: per-team token and ₹ budgets, per-key RPM, clear 429s, accurate usage accounting | Not started |
 | M4 | Semantic cache: embedding-based, configurable threshold and TTL, isolated per team, hit-rate metric | Not started |
 | M5 | Guardrails: PII redaction (phone, email, Aadhaar, PAN), blocked topics, JSON-schema validation with one repair retry | Not started |
@@ -110,6 +142,9 @@ tomato/
   gateway/
     app.py         the gateway service: lifespan, health, error handlers
     chat.py        POST /v1/chat/completions, the hot path
+    router.py      policy -> ordered list of candidate models
+    resilience.py  the retry, backoff and fallback loop
+    breaker.py     per-provider circuit breaker
     hooks.py       the brief's test hooks, mounted only when enabled
     errors.py      the OpenAI error envelope
     providers/     one adapter per upstream API, plus the mock used in tests

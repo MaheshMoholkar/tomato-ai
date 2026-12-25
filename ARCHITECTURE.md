@@ -2,7 +2,7 @@
 
 Tomato AI Platform is five small services around two stores. One of them, the gateway, is on the path of every LLM request. The others exist so the gateway never has to wait for them.
 
-> **This is the design the code is being built to.** So far the gateway serves chat completions through one chosen provider: steps 1, 6 (cheapest model only) and 8 (no retry or fallback yet) of the hot path below. The README's feature status has the detail. Sections are corrected as each part lands, and measured numbers are added only once the code that produces them is in the repository.
+> **This is the design the code is being built to.** So far the gateway authenticates, routes by policy and calls providers with retry, fallback and a circuit breaker: steps 1, 6 and 8 of the hot path below. The README's feature status has the detail. Sections are corrected as each part lands, and measured numbers are added only once the code that produces them is in the repository.
 
 ## Diagram
 
@@ -108,6 +108,12 @@ Each row is a decision that could reasonably have gone the other way.
 | Provider SDK retries | Turned off (`max_retries=0`) | The SDKs' built-in retry behaviour | Retries, backoff and fallback are the gateway's decision; a hidden retry would double the caller's wait and blur the failure counts |
 | Streaming start | Hold the response until the first chunk with content | A few milliseconds before the first byte | A provider that fails at the start is still an ordinary HTTP error, not a broken 200 |
 | Circuit breaker state | In process memory | Fleet-wide detection: each replica learns of an outage separately | No network call on the hot path |
+| Circuit breaker shape | Opens after 5 failures in a 30 s sliding window; after a 20 s cooldown one request probes; success closes it, failure reopens it | Faster reaction from a lower threshold | A window forgets old failures, so a provider with occasional errors is never locked out; one probe means a recovering provider is not hit by a burst |
+| Retry policy | One same-provider retry for 5xx and dropped connections; none for timeouts or 429; a failed provider is not revisited in the request | A provider that would have recovered on a second try | A second timeout doubles the caller's wait; a 429 means stop adding load |
+| Backoff | Exponential with full jitter | A predictable delay | Gateways that failed together do not retry together |
+| Fallback order | The next candidate is always on a different provider | Staying on the preferred vendor's second model | When a provider is down its other models are down too |
+| All breakers open | Probe a skipped provider once before giving up | Strict adherence to the cooldown | An open breaker is a prediction; when the alternative is a certain error, test it |
+| Chaos header | Raises a synthetic 503 at the exact point a real call would fail, only when the eval hooks are on | A separate test-only path | Retry, breaker and fallback run their real code, and the header cannot be used against production |
 | Config freshness | Short in-memory cache of key and team config | Instant revocation and budget changes | Zero SQL per request in steady state |
 | Rate limiter | Sliding-window log (sorted set) | Memory: one entry per request per minute | Exact, no burst at window edges, simple to explain |
 | Redis down | Fail open on limits | Limits are unenforced during a Redis outage | An outage of the limiter should not be an outage of every team |
@@ -123,8 +129,8 @@ The behaviour the design aims for:
 
 | What fails | What callers see |
 | --- | --- |
-| One provider (errors, timeouts, 429s) | Nothing. Retried, then served by another provider |
-| Every provider | 503 listing what was tried |
+| One provider (errors, timeouts, 429s) | Nothing. Retried, then served by another provider. Breaker opens after 5 faults in 30 s |
+| Every provider | 503 `all_providers_failed` listing what was tried |
 | Redis | Requests still served. Rate limits and budgets unenforced, exact cache off, traces lost |
 | Postgres | Requests from keys already cached are served briefly, then fail on key lookup. Semantic cache becomes a miss |
 | Control plane | Nothing. Admin UI is down; traffic is unaffected |

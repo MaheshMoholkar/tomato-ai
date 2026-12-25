@@ -52,6 +52,13 @@ class Settings:
     first_chunk_timeout_s = float(os.environ.get("FIRST_CHUNK_TIMEOUT_S", "20"))
     default_max_tokens = int(os.environ.get("DEFAULT_MAX_TOKENS", "4096"))
 
+    # --- resilience ---
+    same_provider_retries = int(os.environ.get("SAME_PROVIDER_RETRIES", "1"))
+    backoff_base_s = float(os.environ.get("BACKOFF_BASE_S", "0.15"))
+    breaker_failure_threshold = int(os.environ.get("BREAKER_FAILURE_THRESHOLD", "5"))
+    breaker_window_s = float(os.environ.get("BREAKER_WINDOW_S", "30"))
+    breaker_cooldown_s = float(os.environ.get("BREAKER_COOLDOWN_S", "20"))
+
     # --- gateway ---
     auth_cache_ttl_s = float(os.environ.get("AUTH_CACHE_TTL_S", "5"))
     max_body_bytes = int(os.environ.get("MAX_BODY_BYTES", str(2 * 1024 * 1024)))

@@ -10,10 +10,12 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from tomato import db, kv
+from tomato.catalog import MODELS
 from tomato.config import settings
-from tomato.gateway import chat, hooks
+from tomato.gateway import chat, hooks, router as routing
+from tomato.gateway.breaker import breaker_for
 from tomato.gateway.errors import GatewayError, envelope, gateway_error_handler
-from tomato.gateway.providers import load_providers
+from tomato.gateway.providers import PROVIDERS, load_providers
 
 _HTTP_CODES = {404: "not_found", 405: "method_not_allowed"}
 
@@ -72,3 +74,18 @@ async def readyz():
         pass
     ready = all(checks.values())
     return JSONResponse({"ok": ready, **checks}, status_code=200 if ready else 503)
+
+
+@app.get("/api/status")
+async def status():
+    """Live routing state: which providers are up, breaker states, measured latency."""
+    return {
+        "providers": {name: breaker_for(name).snapshot() for name in PROVIDERS},
+        "models": [
+            {"id": m.id, "provider": m.provider, "tier": m.tier, "quality": m.quality,
+             "input_usd": m.input_usd, "output_usd": m.output_usd,
+             "latency_ms": round(routing.latency_of(m), 1)}
+            for m in MODELS.values() if m.provider in PROVIDERS
+        ],
+        "eval_hooks": settings.enable_eval_hooks,
+    }
