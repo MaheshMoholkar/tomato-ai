@@ -2,7 +2,7 @@
 
 An internal LLM gateway for a company where many product teams call several LLM providers directly. One OpenAI-compatible API in front of the providers, with routing, fallbacks, caching, guardrails, budgets, a prompt registry, evals and tracing, plus a reference refund-resolution agent that runs on it.
 
-> **Status: work in progress.** M1 (the gateway API) and M2 (routing and resilience) are built and tested on mock providers; the other requirements are not started. See [Feature status](#feature-status) for exactly what has been run and how. The design is in [ARCHITECTURE.md](ARCHITECTURE.md).
+> **Status: work in progress.** M1 (the gateway API), M2 (routing and resilience) and M3 (budgets and rate limits) are built and tested on mock providers; the other requirements are not started. See [Feature status](#feature-status) for exactly what has been run and how. The design is in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## The problem
 
@@ -96,6 +96,22 @@ curl -s -D - localhost:8080/v1/chat/completions -H "Authorization: Bearer $KEY" 
   -d '{"model":"auto","messages":[{"role":"user","content":"Say hello in five words."}]}'
 ```
 
+## Budgets and rate limits
+
+Checked in one atomic Redis script before the model is called, so two gateway replicas can never both take the last slot or the last rupee.
+
+| Limit | Scope | When it is hit |
+| --- | --- | --- |
+| Requests per minute | Per API key, sliding 60 s window | 429 `rate_limit_exceeded` with `Retry-After` and the `X-RateLimit-*` headers OpenAI uses |
+| ₹ budget | Per team, per calendar month | 429 `budget_exceeded` |
+| Token budget | Per team, per calendar month | 429 `token_budget_exceeded` |
+
+An admitted request places a **hold**: an estimate of its cost, kept until it finishes and is charged what the provider actually reported. The check is `spent + holds >= budget`, so a burst arriving together at a nearly empty budget cannot all pass. A 429 caused only by holds says so and carries `Retry-After: 2`; a budget that is really spent carries `X-Should-Retry: false`, which stops OpenAI SDKs from retrying a request that cannot succeed.
+
+Usage is taken from the provider's own token counts, for streams too. `GET /v1/usage` returns the calling team's spend, tokens and request count for the month; every response carries `X-Tomato-Cost-Inr`.
+
+If Redis is down the limits fail open: requests are served unmetered rather than every team going offline.
+
 ## Fixed contracts
 
 The brief's automated tests call these, so they must be kept exactly.
@@ -104,7 +120,7 @@ The brief's automated tests call these, so they must be kept exactly.
 | --- | --- |
 | `POST /v1/chat/completions`, OpenAI-compatible, with `stream: true` and `tools` supported | Built |
 | The team's key arrives in `Authorization: Bearer` | Built |
-| `POST /api/eval/team` with optional `{"rpm", "budget_inr", "blocked_topics"}` creates a team with one key and returns `{"api_key"}` | Built. The three options are stored; enforcing them is M3 and M5 |
+| `POST /api/eval/team` with optional `{"rpm", "budget_inr", "blocked_topics"}` creates a team with one key and returns `{"api_key"}` | Built. `rpm` and `budget_inr` are enforced; `blocked_topics` is stored and enforced with M5 |
 | `GET /api/eval/providers` returns `{"providers": ["<name>", ...]}`, the names the chaos header accepts | Built |
 | The eval hooks are enabled by an environment flag on the deployment (`ENABLE_EVAL_HOOKS`) | Built |
 | An unknown model name (for example `"model": "auto"`) routes by the team's policy | Built |
@@ -116,7 +132,7 @@ The brief's automated tests call these, so they must be kept exactly.
 | --- | --- | --- |
 | M1 | Gateway: chat completions, SSE streaming, tool calls, 2+ providers, per-team API keys | Built. Passes its tests on the mock providers, including through the OpenAI SDK. Adapters for Anthropic and OpenAI-compatible APIs are written; not yet run against real providers from this repository |
 | M2 | Routing and resilience: per-route policy, fallback on 429/5xx/timeout, retries, backoff, circuit breaker | Built. Passes its tests on the mock providers: policies, the chaos header both ways, fallback on 429/500/503 and timeouts, breaker opening, skipping and probing. Not yet run against real providers from this repository |
-| M3 | Budgets and rate limits: per-team token and ₹ budgets, per-key RPM, clear 429s, accurate usage accounting | Not started |
+| M3 | Budgets and rate limits: per-team token and ₹ budgets, per-key RPM, clear 429s, accurate usage accounting | Built. Passes its tests on the mock providers: per-key rate limit with `Retry-After`, ₹ and token budgets, holds under a concurrent burst, streamed usage billed, spend equal to the provider's token counts. Not yet run against real providers from this repository |
 | M4 | Semantic cache: embedding-based, configurable threshold and TTL, isolated per team, hit-rate metric | Not started |
 | M5 | Guardrails: PII redaction (phone, email, Aadhaar, PAN), blocked topics, JSON-schema validation with one repair retry | Not started |
 | M6 | Prompt registry and evals: versioned prompts, eval datasets, v1 vs v2 across 2 models, promote without deploy | Not started |
@@ -142,6 +158,7 @@ tomato/
   gateway/
     app.py         the gateway service: lifespan, health, error handlers
     chat.py        POST /v1/chat/completions, the hot path
+    limits.py      rate limit and budget check in one Redis script; usage accounting
     router.py      policy -> ordered list of candidate models
     resilience.py  the retry, backoff and fallback loop
     breaker.py     per-provider circuit breaker

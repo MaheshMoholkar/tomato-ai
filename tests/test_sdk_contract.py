@@ -81,6 +81,31 @@ async def test_sdk_raises_its_own_typed_errors(sdk):
     assert caught.value.code == "invalid_messages"
 
 
+async def test_sdk_raises_a_typed_rate_limit_error(sdk):
+    limited = await sdk(rpm=1)
+    await limited.chat.completions.create(model="auto", messages=[{"role": "user", "content": "first"}])
+    with pytest.raises(openai.RateLimitError) as caught:
+        await limited.chat.completions.create(model="auto", messages=[{"role": "user", "content": "second"}])
+    assert caught.value.code == "rate_limit_exceeded"
+
+
+async def test_sdk_retries_a_rate_limit_but_not_a_spent_budget(sdk, team):
+    """With retries on, the SDK must give up at once on a spent budget (we send
+    X-Should-Retry: false). Otherwise every app would hammer a 429 it cannot fix."""
+    key = (await team(budget_inr=0))["Authorization"].removeprefix("Bearer ")
+    seen = []
+
+    async def count(request):
+        seen.append(request.url.path)
+
+    client = openai.AsyncOpenAI(
+        api_key=key, base_url="http://gateway/v1", max_retries=3,
+        http_client=openai.DefaultAsyncHttpxClient(transport=httpx2.ASGITransport(app=app), event_hooks={"request": [count]}))
+    with pytest.raises(openai.RateLimitError):
+        await client.chat.completions.create(model="auto", messages=[{"role": "user", "content": "x"}])
+    assert len(seen) == 1
+
+
 async def test_sdk_lists_models(sdk):
     client = await sdk()
     assert "auto" in [model.id async for model in client.models.list()]

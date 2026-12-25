@@ -2,7 +2,7 @@
 
 Tomato AI Platform is five small services around two stores. One of them, the gateway, is on the path of every LLM request. The others exist so the gateway never has to wait for them.
 
-> **This is the design the code is being built to.** So far the gateway authenticates, routes by policy and calls providers with retry, fallback and a circuit breaker: steps 1, 6 and 8 of the hot path below. The README's feature status has the detail. Sections are corrected as each part lands, and measured numbers are added only once the code that produces them is in the repository.
+> **This is the design the code is being built to.** So far the gateway authenticates, enforces rate limits and budgets, routes by policy, calls providers with retry, fallback and a circuit breaker, and records usage: steps 1, 2, 6, 8 and 10 of the hot path below. The README's feature status has the detail. Sections are corrected as each part lands, and measured numbers are added only once the code that produces them is in the repository.
 
 ## Diagram
 
@@ -90,6 +90,8 @@ Planned Redis keys, all under one prefix (see `kv.k`):
 | --- | --- | --- |
 | `rl:{key_id}` | sorted set | Sliding 60 s window of request timestamps |
 | `spend:{team}:{YYYYMM}`, `tokens:{team}:{YYYYMM}` | number | Monthly budget counters |
+| `holds:{team}` | sorted set | Estimated cost of requests still in flight; entries expire after two minutes |
+| `stats:{team}:{YYYYMM}` | hash | Request counters behind `GET /v1/usage` |
 | `cache:{team}:{hash}` | string, TTL | Exact-match cache tier |
 | `traces` | stream | The trace queue, capped in length |
 
@@ -115,6 +117,8 @@ Each row is a decision that could reasonably have gone the other way.
 | All breakers open | Probe a skipped provider once before giving up | Strict adherence to the cooldown | An open breaker is a prediction; when the alternative is a certain error, test it |
 | Chaos header | Raises a synthetic 503 at the exact point a real call would fail, only when the eval hooks are on | A separate test-only path | Retry, breaker and fallback run their real code, and the header cannot be used against production |
 | Config freshness | Short in-memory cache of key and team config | Instant revocation and budget changes | Zero SQL per request in steady state |
+| Budget enforcement | Admit on `spent + holds < budget`; each admitted request holds an estimate, priced at the planned model, until it is charged its real cost | A team near its limit is refused slightly early while requests are in flight; one request can still overshoot | A burst cannot overspend, and billing still uses exact provider numbers only |
+| Limit check | One Lua script for rate limit, budget and hold | Readability of plain commands | Atomic across replicas in a single round trip |
 | Rate limiter | Sliding-window log (sorted set) | Memory: one entry per request per minute | Exact, no burst at window edges, simple to explain |
 | Redis down | Fail open on limits | Limits are unenforced during a Redis outage | An outage of the limiter should not be an outage of every team |
 | Trace delivery | At-least-once queue + idempotent insert | Traces are dropped if the worker is down long enough to fill the stream cap | The gateway must never block on, or fail because of, telemetry |

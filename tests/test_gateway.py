@@ -1,8 +1,11 @@
 """End-to-end tests of the gateway over HTTP, using the mock providers."""
+import asyncio
 import json
 
-from tomato import auth, db
+from tomato import auth, db, kv
+from tomato.catalog import MODELS
 from tomato.config import settings
+from tomato.gateway import background, limits
 from tomato.gateway.breaker import breaker_for
 from tomato.gateway.providers import PROVIDERS
 
@@ -86,11 +89,27 @@ async def test_unknown_model_name_is_routed_not_rejected(client, team):
         assert reply.status_code == 200 and reply.headers["x-tomato-model"] == "mock-small"  # the team's policy: cheapest
 
 
-async def test_malformed_bodies_are_400s(client, team):
-    headers = await team()
-    for raw in (b"{not json", b"[1, 2, 3]", b'{"messages": []}', b'{"messages": "hello"}', b'{"model": "auto"}'):
-        reply = await client.post(URL, content=raw, headers=headers)
-        assert reply.status_code == 400 and reply.json()["error"]["type"] == "invalid_request_error", raw
+async def test_malformed_requests_get_specific_400s_and_cost_nothing(client, team):
+    headers = await team(rpm=2)
+    user = [{"role": "user", "content": "hi"}]
+    for body in ({"messages": [{"role": "wizard", "content": "hi"}]}, {"messages": [{"role": "user", "content": 42}]},
+                 {"messages": user, "max_tokens": "ten"}, {"messages": user, "max_tokens": -5}, {"messages": user, "stream": "yes"},
+                 {"messages": user, "tools": "get_order"}, {"messages": user, "n": 3}, {"messages": user, "response_format": "json"},
+                 {"messages": "hello"}, [1, 2, 3]):
+        reply = await client.post(URL, json=body, headers=headers)
+        assert reply.status_code == 400 and reply.json()["error"]["message"], body
+    # none of those used a rate-limit slot: the key still has both of its requests
+    assert [(await client.post(URL, json=ask(f"ok {i}"), headers=headers)).status_code for i in range(3)] == [200, 200, 429]
+    wrong_method = await client.get(URL)
+    assert wrong_method.status_code in (404, 405) and wrong_method.json()["error"]["message"]   # still the error envelope
+
+
+async def test_common_openai_settings_are_all_accepted(client, team):
+    body = ask("settings", temperature=0.3, top_p=0.9, n=1, user="customer-42", stop=["\n\n"], seed=7, presence_penalty=0.1,
+               frequency_penalty=0.1, metadata={"k": "v"}, logit_bias={}, store=False, an_unknown_future_field=True,
+               max_completion_tokens=50)
+    body["messages"] = [{"role": "developer", "content": "be brief"}] + body["messages"]
+    assert (await client.post(URL, json=body, headers=await team())).status_code == 200
 
 
 async def test_models_endpoint_lists_auto_and_needs_a_key(client, team):
@@ -220,6 +239,111 @@ async def test_stream_falls_back_when_a_provider_dies_after_its_opening_event(cl
     assert reply.status_code == 200 and reply.headers["x-tomato-provider"] == "mock-b"
     text = "".join(json.loads(e)["choices"][0]["delta"].get("content") or "" for e in sse_events(reply.text)[:-1])
     assert text.startswith("[mock-b]") and "error" not in reply.text
+
+
+# --------------------------------------------------- M3 budgets & limits
+async def test_rate_limit_is_per_key_with_retry_after(client, team):
+    limited, other = await team(rpm=2), await team(rpm=2)
+    assert [(await client.post(URL, json=ask(f"r{i}"), headers=limited)).status_code for i in range(3)] == [200, 200, 429]
+    blocked = await client.post(URL, json=ask("again"), headers=limited)
+    assert blocked.json()["error"]["code"] == "rate_limit_exceeded" and int(blocked.headers["retry-after"]) >= 1
+    assert (await client.post(URL, json=ask("me too"), headers=other)).status_code == 200
+
+
+async def test_budget_blocks_once_spent(client, team):
+    headers = await team(budget_inr=0.00001)
+    first = await client.post(URL, json=ask("spend the whole budget"), headers=headers)
+    assert first.status_code == 200
+    second = await client.post(URL, json=ask("one more"), headers=headers)
+    assert second.status_code == 429 and second.json()["error"]["code"] == "budget_exceeded"
+    assert (await client.post(URL, json=ask("x"), headers=await team(budget_inr=0))).status_code == 429
+
+
+async def test_stream_usage_is_billed(client, team):
+    headers = await team(budget_inr=0.00001)
+    await client.post(URL, json=ask("streamed spend", stream=True), headers=headers)
+    assert (await client.post(URL, json=ask("next"), headers=headers)).status_code == 429
+
+
+async def test_budget_holds_stop_a_concurrent_burst_from_overspending(client, team):
+    headers = await team(budget_inr=0.00001)
+    replies = await asyncio.gather(*[
+        client.post(URL, json=ask(f"burst {i} [mock:sleep=80]"), headers=headers) for i in range(8)])
+    codes = sorted(r.status_code for r in replies)
+    assert codes == [200] + [429] * 7                 # one request holds the whole budget; the rest wait their turn
+    assert "in progress" in next(r for r in replies if r.status_code == 429).json()["error"]["message"]
+
+
+async def test_hold_is_priced_at_the_planned_model_so_honest_bursts_pass(client, team):
+    headers = await team(budget_inr=1)
+    replies = await asyncio.gather(*[client.post(URL, json=ask(f"small request {i}"), headers=headers) for i in range(20)])
+    assert [r.status_code for r in replies] == [200] * 20          # ₹1 easily covers 20 tiny requests
+
+
+async def test_budget_429_distinguishes_spent_from_held(client, team):
+    headers = await team(budget_inr=0.00001)
+    replies = await asyncio.gather(*[client.post(URL, json=ask(f"race {i} [mock:sleep=80]"), headers=headers) for i in range(3)])
+    held = next(r for r in replies if r.status_code == 429)
+    assert held.headers["retry-after"] == "2" and "x-should-retry" not in held.headers and "in progress" in held.json()["error"]["message"]
+    spent = await client.post(URL, json=ask("after"), headers=headers)
+    assert spent.status_code == 429 and spent.headers["x-should-retry"] == "false" and "retry-after" not in spent.headers
+
+
+async def test_spent_budget_tells_sdks_not_to_retry_but_rate_limit_says_when(client, team):
+    broke = await client.post(URL, json=ask("x"), headers=await team(budget_inr=0))
+    assert broke.status_code == 429 and broke.headers["x-should-retry"] == "false"
+    limited = await team(rpm=1)
+    first = await client.post(URL, json=ask("one"), headers=limited)
+    assert first.headers["x-ratelimit-reset-requests"].endswith("s")
+    second = await client.post(URL, json=ask("two"), headers=limited)
+    assert second.status_code == 429 and "x-should-retry" not in second.headers and "retry-after" in second.headers
+
+
+async def test_token_budget_blocks_once_used(client, team):
+    headers = await team()
+    context = await auth.lookup(headers["Authorization"].removeprefix("Bearer "))
+    await db.pool().execute("UPDATE teams SET token_budget = 5 WHERE id = $1::uuid", context.team_id)
+    auth.forget_cache()
+    assert (await client.post(URL, json=ask("use more than five tokens in total"), headers=headers)).status_code == 200
+    blocked = await client.post(URL, json=ask("one more"), headers=headers)
+    assert blocked.status_code == 429 and blocked.json()["error"]["code"] == "token_budget_exceeded"
+
+
+async def test_accounting_matches_the_providers_token_counts(client, team):
+    headers = await team(budget_inr=5)
+    total_tokens, total_cost = 0, 0.0
+    for stream in (False, True):
+        body = ask("count these tokens exactly", stream=stream, stream_options={"include_usage": True} if stream else None)
+        reply = await client.post(URL, json={k: v for k, v in body.items() if v is not None}, headers=headers)
+        usage = json.loads(sse_events(reply.text)[-2])["usage"] if stream else reply.json()["usage"]
+        model = MODELS[reply.headers["x-tomato-model"]]
+        total_tokens += usage["total_tokens"]
+        total_cost += model.cost_inr(usage["prompt_tokens"], usage["completion_tokens"])
+        if not stream:
+            assert float(reply.headers["x-tomato-cost-inr"]) == round(total_cost, 6) == reply.json()["x_tomato"]["cost_inr"]
+    await background.drain()
+    usage = (await client.get("/v1/usage", headers=headers)).json()
+    assert usage["tokens"] == total_tokens and abs(usage["spent_inr"] - total_cost) < 1e-9
+    assert usage["requests"] == 2 and usage["budget_inr"] == 5
+
+
+async def test_holds_are_released_however_a_request_ends(client, team):
+    headers = await team(budget_inr=5)
+    context = await auth.lookup(headers["Authorization"].removeprefix("Bearer "))
+    await client.post(URL, json=ask("held then billed"), headers=headers)                # normal: record() drops it
+    await client.post(URL, json=ask("streamed", stream=True), headers=headers)           # live stream
+    PROVIDERS["mock-a"].fail_status = 400
+    assert (await client.post(URL, json=ask("rejected upstream"), headers=headers)).status_code == 400
+    assert (await client.post(URL, json=ask("all down"), headers={**headers, "X-Tomato-Chaos": "fail-provider=mock-a,mock-b"})).status_code == 503
+    assert await kv.client().zcard(limits.holds_key(context.team_id)) == 0
+
+
+async def test_limits_fail_open_when_redis_is_down(client, team, monkeypatch):
+    async def broken(*args, **kwargs):
+        raise ConnectionError("redis is down")
+    monkeypatch.setattr(limits, "_check_script", broken)
+    reply = await client.post(URL, json=ask("still served"), headers=await team(rpm=1, budget_inr=0))
+    assert reply.status_code == 200
 
 
 # ------------------------------------------------------ keys and teams

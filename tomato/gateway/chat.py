@@ -2,10 +2,11 @@
 
 Read `_handle()` first. It is the whole request pipeline in order:
 
-    authenticate -> parse -> route -> provider call (with fallback) -> respond
+    authenticate -> parse -> route -> rate limit & budget
+    -> provider call (with fallback) -> account usage -> respond
 
-Later steps (limits, guardrails, cache, tracing) slot in between these as
-they are built.
+Later steps (guardrails, cache, tracing) slot in between these as they are
+built.
 """
 import json
 import re
@@ -20,12 +21,14 @@ from tomato import auth
 from tomato.auth import KeyContext
 from tomato.catalog import MODELS, ModelInfo
 from tomato.config import settings
-from tomato.gateway import resilience, router as routing
+from tomato.gateway import background, limits, resilience, router as routing
 from tomato.gateway.errors import GatewayError
 from tomato.gateway.providers import PROVIDERS
-from tomato.gateway.providers.base import ProviderError
+from tomato.gateway.providers.base import ProviderError, estimate_tokens
 
 router = APIRouter()
+
+ZERO_USAGE = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
 
 
 @dataclass
@@ -41,6 +44,13 @@ class Ctx:
     attempts: list = field(default_factory=list)
     provider: str | None = None
     model: str | None = None
+    status: int = 200
+    usage: dict = field(default_factory=lambda: dict(ZERO_USAGE))
+    cost_inr: float = 0.0
+    limit_headers: dict = field(default_factory=dict)
+    hold: str | None = None       # budget hold placed at admission; released when the request ends
+    hold_deferred: bool = False   # True while a live stream is still running (it releases at its end)
+    emitted: bool = False
 
     @property
     def fallback(self) -> bool:
@@ -74,21 +84,84 @@ async def _authenticate(request: Request) -> KeyContext:
     return key
 
 
-async def _read_body(request: Request) -> dict:
+def _reject_constant(name: str):
+    raise ValueError(f"{name} is not valid JSON")
+
+
+async def _read_body(request: Request):
+    """Parse the request strictly. Anything a provider's HTTP client could choke
+    on is refused here with a 400, as the caller's mistake. If it travelled
+    further it would fail inside the provider call, look like a provider fault,
+    and count against the circuit breaker that every team shares."""
     raw = await request.body()
     if len(raw) > settings.max_body_bytes:
         raise GatewayError(413, f"Request body is larger than {settings.max_body_bytes} bytes.",
                            "invalid_request_error", "request_too_large")
     try:
-        body = json.loads(raw)
+        body = json.loads(raw, parse_constant=_reject_constant)   # NaN and Infinity are not JSON
+        json.dumps(body, ensure_ascii=False).encode("utf-8")      # lone surrogates cannot be sent upstream
     except Exception:
-        raise GatewayError(400, "Request body must be valid JSON.", "invalid_request_error", "invalid_json")
-    if not isinstance(body, dict):
-        raise GatewayError(400, "The request body must be a JSON object.", "invalid_request_error", "invalid_request")
-    messages = body.get("messages")
-    if not isinstance(messages, list) or not messages:
-        raise GatewayError(400, "'messages' must be a non-empty array.", "invalid_request_error", "invalid_messages")
+        raise GatewayError(400, "Request body must be valid JSON (UTF-8, no NaN or Infinity).",
+                           "invalid_request_error", "invalid_json")
     return body
+
+ROLES = {"system", "developer", "user", "assistant", "tool", "function"}
+
+
+def _validate(body) -> None:
+    """Refuse a malformed request with a specific 400 before it costs anything:
+    no rate-limit slot, no budget hold, no provider call. The message says what
+    is wrong, in OpenAI's error shape, so the caller's SDK shows it."""
+    def bad(message: str, code: str = "invalid_request"):
+        raise GatewayError(400, message, "invalid_request_error", code)
+
+    if not isinstance(body, dict):
+        bad("The request body must be a JSON object.")
+    messages = body.get("messages")
+    if not (isinstance(messages, list) and messages) and not body.get("prompt"):
+        bad("'messages' must be a non-empty array.", "invalid_messages")
+    for index, message in enumerate(messages or []):
+        if not isinstance(message, dict) or message.get("role") not in ROLES:
+            bad(f"messages[{index}].role must be one of: {', '.join(sorted(ROLES))}.", "invalid_messages")
+        content = message.get("content")
+        if content is not None and not isinstance(content, (str, list)):
+            bad(f"messages[{index}].content must be a string, an array of parts, or null.", "invalid_messages")
+        if isinstance(content, list) and not all(isinstance(part, dict) for part in content):
+            bad(f"messages[{index}].content parts must be objects.", "invalid_messages")
+    for name in ("max_tokens", "max_completion_tokens"):
+        value = body.get(name)
+        if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 1):
+            bad(f"'{name}' must be a positive integer.")
+    if body.get("stream") is not None and not isinstance(body["stream"], bool):
+        bad("'stream' must be true or false.")
+    if body.get("tools") is not None and not (isinstance(body["tools"], list) and all(
+            isinstance(t, dict) and isinstance(t.get("function"), dict) and t["function"].get("name") for t in body["tools"])):
+        bad("'tools' must be an array of {\"type\": \"function\", \"function\": {\"name\": ...}} objects.")
+    if body.get("n") not in (None, 1):
+        bad("Only n=1 is supported.", "unsupported_parameter")
+    response_format = body.get("response_format")
+    if response_format is not None and not (isinstance(response_format, dict) and isinstance(response_format.get("type"), str)):
+        bad("'response_format' must be an object with a 'type'.")
+
+
+def _estimate_cost_inr(body: dict, planned: ModelInfo) -> float:
+    """A guess at what this request will cost, used as its budget hold: prompt
+    size at ~4 characters per token plus the output it may produce, priced at
+    the model routing has planned. Pricing at the dearest model instead looked
+    safer but refused honest traffic: 20 parallel small requests each held
+    ₹0.44 against a ₹1 budget when their real cost was under a paisa."""
+    prompt_tokens = estimate_tokens(json.dumps(body.get("messages") or ""))
+    output_tokens = min(body.get("max_completion_tokens") or body.get("max_tokens") or 512, 1024)
+    return planned.cost_inr(prompt_tokens, output_tokens)
+
+
+def _emit(ctx: Ctx) -> None:
+    """Close the books on a request. Called once per request, after the caller
+    has its answer."""
+    if ctx.emitted or ctx.key is None:
+        return
+    ctx.emitted = True
+    background.run_in_background(limits.count(ctx.key, "bypass"))
 
 
 async def _call(ctx: Ctx, candidates: list[ModelInfo], call, chaos: set[str], timeout_s: float | None = None):
@@ -108,9 +181,25 @@ async def _call(ctx: Ctx, candidates: list[ModelInfo], call, chaos: set[str], ti
     return result, candidate
 
 
+async def _account(ctx: Ctx, candidate: ModelInfo, usage: dict) -> None:
+    """Money is synchronous: the team's counters are updated before the response
+    finishes, so a team at its budget is stopped on its very next request."""
+    ctx.usage = {
+        "prompt_tokens": ctx.usage["prompt_tokens"] + usage.get("prompt_tokens", 0),
+        "completion_tokens": ctx.usage["completion_tokens"] + usage.get("completion_tokens", 0),
+    }
+    ctx.usage["total_tokens"] = ctx.usage["prompt_tokens"] + ctx.usage["completion_tokens"]
+    cost = candidate.cost_inr(usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0))
+    ctx.cost_inr += cost
+    hold, ctx.hold = ctx.hold, None   # the real cost replaces the estimate
+    await limits.record(ctx.key, usage.get("prompt_tokens", 0) + usage.get("completion_tokens", 0), cost, hold)
+
+
 def _headers(ctx: Ctx) -> dict:
     """Response headers that make the gateway's decisions visible to callers and tests."""
     return {
+        **ctx.limit_headers,
+        "X-Tomato-Cost-Inr": f"{ctx.cost_inr:.6f}",
         "X-Tomato-Trace-Id": ctx.trace_id,
         "X-Request-Id": ctx.trace_id,
         "X-Tomato-Provider": ctx.provider or "none",
@@ -128,7 +217,7 @@ def _metadata(ctx: Ctx) -> dict:
     cannot read response headers. OpenAI SDKs ignore fields they do not know."""
     return {
         "trace_id": ctx.trace_id, "provider": ctx.provider, "policy": ctx.policy,
-        "route": ctx.route, "fallback": ctx.fallback,
+        "route": ctx.route, "fallback": ctx.fallback, "cost_inr": round(ctx.cost_inr, 6),
     }
 
 
@@ -145,8 +234,16 @@ async def chat_completions(request: Request):
     try:
         return await _handle(request, ctx)
     except GatewayError as error:
+        ctx.status = error.status
         error.headers = {**_headers(ctx), **error.headers}
+        _emit(ctx)
         raise
+    finally:
+        # A request that was never billed (rejected before the model answered) still holds
+        # part of the budget. Give it back before the caller can send the next request.
+        if ctx.hold is not None and not ctx.hold_deferred and ctx.key is not None:
+            hold, ctx.hold = ctx.hold, None
+            await limits.release(ctx.key, hold)
 
 
 async def _handle(request: Request, ctx: Ctx):
@@ -154,6 +251,8 @@ async def _handle(request: Request, ctx: Ctx):
     key = ctx.key = await _authenticate(request)
 
     body = await _read_body(request)
+    _validate(body)
+
     headers = request.headers
     chaos = _chaos_providers(request)
     ctx.stream = bool(body.get("stream"))
@@ -170,18 +269,25 @@ async def _handle(request: Request, ctx: Ctx):
     include_usage = bool((body.get("stream_options") or {}).get("include_usage"))
 
     # 2. Routing: policy -> ordered candidates. The tail of the list is the fallback chain.
+    #    Pure computation, done first so the budget hold can be priced at the planned model.
     candidates = routing.plan(ctx.policy, body.get("model"), set(PROVIDERS))
     if headers.get("x-tomato-no-fallback"):
         candidates = candidates[:1]
     if not candidates:
         raise GatewayError(503, "No LLM provider is configured on this gateway.", "api_error", "no_providers")
 
-    # 3. Call the model.
+    # 3. Rate limit and budget: one Redis round trip. Raises 429.
+    ctx.limit_headers, ctx.hold = await limits.check(key, _estimate_cost_inr(body, candidates[0]))
+
+    # 4. Call the model.
     if ctx.stream:
         return await _stream(ctx, body, candidates, chaos, include_usage)
-    response, _ = await _call(ctx, candidates, lambda c: PROVIDERS[c.provider].complete(c, body), chaos)
+    response, candidate = await _call(ctx, candidates, lambda c: PROVIDERS[c.provider].complete(c, body), chaos)
+    await _account(ctx, candidate, response.get("usage") or {})
 
     response["id"] = ctx.trace_id
+    response["usage"] = ctx.usage
+    _emit(ctx)
     return JSONResponse({**response, "x_tomato": _metadata(ctx)}, headers=_headers(ctx))
 
 
@@ -210,32 +316,77 @@ async def _stream(ctx: Ctx, body: dict, candidates: list[ModelInfo], chaos: set[
                 raise ProviderError(502, "provider ended the stream before producing anything", candidate.provider)
         return opening, iterator
 
-    (opening, iterator), _ = await _call(
+    (opening, iterator), candidate = await _call(
         ctx, candidates, open_stream, chaos, timeout_s=settings.first_chunk_timeout_s
     )
+    ctx.hold_deferred = True   # from here the stream owns the hold; finish() releases it via _account()
 
-    def forwardable(chunk: dict) -> dict | None:
+    text_parts: list[str] = []
+    state = {"usage": None, "done": False}
+
+    def absorb(chunk: dict) -> dict | None:
+        """Record what a chunk tells us; return what to forward (or None)."""
         chunk["id"] = ctx.trace_id
+        if chunk.get("usage"):
+            state["usage"] = chunk["usage"]
+        for choice in chunk.get("choices") or []:
+            if (choice.get("delta") or {}).get("content"):
+                text_parts.append(choice["delta"]["content"])
         if not chunk.get("choices") and not include_usage:
             return None  # the usage-only chunk: we always ask upstream for it, but only forward it if the caller asked
         return chunk
 
+    async def finish() -> None:
+        if state["done"]:
+            return
+        state["done"] = True
+        usage = state["usage"] or {
+            # The provider never reported usage (the stream broke): estimate, so the tokens are still billed.
+            "prompt_tokens": estimate_tokens(json.dumps(body.get("messages"))),
+            "completion_tokens": estimate_tokens("".join(text_parts)),
+        }
+        await _account(ctx, candidate, usage)
+        _emit(ctx)
+
     async def generate():
         try:
             for chunk in opening:                 # what we read before committing to this provider
-                if forwardable(chunk) is not None:
-                    yield _sse(chunk)
+                forward = absorb(chunk)
+                if forward is not None:
+                    yield _sse(forward)
             async for chunk in iterator:          # the rest, as it arrives
-                if forwardable(chunk) is not None:
-                    yield _sse(chunk)
+                forward = absorb(chunk)
+                if forward is not None:
+                    yield _sse(forward)
+            await finish()  # budgets are updated before the stream is declared done
+            yield "data: [DONE]\n\n"
         except ProviderError as error:
-            yield _sse({"error": {"message": f"Upstream stream interrupted: {error.message}",
-                                  "type": "api_error", "code": "stream_interrupted"}})
-        yield "data: [DONE]\n\n"
+            ctx.status = 502
+            await finish()
+            yield _sse({"error": {"message": f"Upstream stream interrupted: {error.message}", "type": "api_error", "code": "stream_interrupted"}})
+            yield "data: [DONE]\n\n"
+        finally:
+            if not state["done"]:
+                # The caller hung up mid-stream. Still bill what was generated.
+                background.run_in_background(finish())
 
     return StreamingResponse(generate(), media_type="text/event-stream", headers={
         **_headers(ctx), "Cache-Control": "no-cache", "X-Accel-Buffering": "no",
     })
+
+
+@router.get("/v1/usage")
+async def team_usage(request: Request):
+    """What the calling team has used this month, live from Redis: spend against
+    budget, tokens and request count."""
+    key = await _authenticate(request)
+    used, stats = await limits.usage(key.team_id), await limits.stats(key.team_id)
+    return {
+        "team": key.team_name,
+        "spent_inr": round(used["spent_inr"], 6), "budget_inr": key.budget_inr,
+        "tokens": used["tokens"], "token_budget": key.token_budget,
+        "requests": stats.get("requests", 0),
+    }
 
 
 @router.get("/v1/models")
