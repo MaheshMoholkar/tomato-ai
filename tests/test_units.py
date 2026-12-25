@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from tomato.catalog import MODELS
 from tomato.config import settings
 from tomato.gateway import guardrails, resilience, router
+from tomato.gateway.cache import guard_signature, is_cacheable, scope_hash
 from tomato.gateway.breaker import CLOSED, HALF_OPEN, OPEN, CircuitBreaker
 from tomato.gateway.providers.anthropic_provider import from_anthropic, to_anthropic
 from tomato.gateway.providers.base import ProviderError
@@ -260,3 +261,32 @@ def test_fastest_follows_measured_latency():
 
 def test_no_configured_provider_means_no_candidates():
     assert router.plan("cheapest", "auto", set()) == []
+
+
+# ---------------------------------------------------------- cache guard
+def test_guard_pins_numbers_and_negation_but_not_wording():
+    assert guard_signature("Refund status for order 1234?") != guard_signature("Refund status for order 1235?")
+    assert guard_signature("Deliver by 5 pm") != guard_signature("Deliver by 6 pm")
+    assert guard_signature("Is this refundable?") != guard_signature("Is this not refundable?")
+    assert guard_signature("Where is ORD-1001?") == guard_signature("where is ord-1001")           # case-insensitive
+    assert guard_signature("What is the capital of France?") == guard_signature("capital of france please")
+    # Names are NOT in the guard: France vs Germany is left to the similarity + confirmation gates.
+
+
+def test_scope_covers_everything_but_the_last_user_message():
+    key = SimpleNamespace(team_id="t")
+    base = {"model": "auto", "messages": [{"role": "system", "content": "be brief"}, {"role": "user", "content": "hi"}]}
+    same = {**base, "messages": [base["messages"][0], {"role": "user", "content": "a different question"}]}
+    assert scope_hash(key, base, "cheapest") == scope_hash(key, same, "cheapest")
+    for changed in ({**base, "model": "mock-large"}, {**base, "temperature": 0.9}, {**base, "max_tokens": 5},
+                    {**base, "messages": [{"role": "system", "content": "be long"}, base["messages"][1]]}):
+        assert scope_hash(key, changed, "cheapest") != scope_hash(key, base, "cheapest")
+    assert scope_hash(key, base, "quality") != scope_hash(key, base, "cheapest")
+
+
+def test_only_plain_single_answer_questions_are_cacheable():
+    question = [{"role": "user", "content": "hi"}]
+    assert is_cacheable({"messages": question})
+    assert not is_cacheable({"messages": question, "tools": [{"type": "function"}]})
+    assert not is_cacheable({"messages": question + [{"role": "tool", "content": "x"}]})
+    assert not is_cacheable({"messages": [{"role": "user", "content": "   "}]})

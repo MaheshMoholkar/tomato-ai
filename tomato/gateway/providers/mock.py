@@ -117,3 +117,6 @@ class MockProvider:
             yield chunk({}, "stop")
             output = plan["text"]
         yield {**base, "choices": [], "usage": self._usage(body, output)}
+
+    async def embed(self, text: str) -> list[float]:
+        raise ProviderError(501, "mock provider has no embeddings", self.name)

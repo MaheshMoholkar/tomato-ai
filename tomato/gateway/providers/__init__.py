@@ -19,7 +19,8 @@ def load_providers() -> dict[str, Provider]:
         PROVIDERS["anthropic"] = AnthropicProvider(settings.anthropic_api_key, settings.anthropic_base_url)
     if settings.openrouter_api_key:
         PROVIDERS["openrouter"] = OpenAIProvider(
-            settings.openrouter_api_key, settings.openrouter_base_url, name="openrouter"
+            settings.openrouter_api_key, settings.openrouter_base_url,
+            name="openrouter", embedding_model=settings.openrouter_embedding_model,
         )
     if settings.enable_mock_provider:
         PROVIDERS["mock-a"] = MockProvider("mock-a")

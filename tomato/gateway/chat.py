@@ -3,12 +3,14 @@
 Read `_handle()` first. It is the whole request pipeline in order:
 
     authenticate -> parse -> route -> rate limit & budget -> PII redaction
-    -> blocked topics -> provider call (with fallback) -> schema check
-    -> account usage -> respond
+    -> blocked topics -> cache lookup -> provider call (with fallback)
+    -> schema check -> account usage -> respond -> [cache write]
 
-Later steps (prompt registry, cache, tracing) slot in between these as they
-are built.
+Everything in square brackets happens after the caller has its answer.
+Later steps (prompt registry, tracing) slot in as they are built.
 """
+import asyncio
+import copy
 import hashlib
 import json
 import re
@@ -23,7 +25,7 @@ from tomato import auth
 from tomato.auth import KeyContext
 from tomato.catalog import MODELS, ModelInfo
 from tomato.config import settings
-from tomato.gateway import background, guardrails, limits, resilience, router as routing
+from tomato.gateway import background, cache, guardrails, limits, resilience, router as routing
 from tomato.gateway.errors import GatewayError
 from tomato.gateway.providers import PROVIDERS
 from tomato.gateway.providers.base import ProviderError, estimate_tokens
@@ -44,13 +46,15 @@ class Ctx:
     policy: str = ""
     requested_model: str = ""
     stream: bool = False
+    cache: str = "bypass"
     attempts: list = field(default_factory=list)
     provider: str | None = None
     model: str | None = None
     status: int = 200
     usage: dict = field(default_factory=lambda: dict(ZERO_USAGE))
     cost_inr: float = 0.0
-    extra_cost_inr: float = 0.0   # guardrail calls made on the caller's behalf, not yet billed
+    extra_cost_inr: float = 0.0   # guardrail and embedding calls made on the caller's behalf, not yet billed
+    similarity: float | None = None
     pii: dict = field(default_factory=dict)
     repaired: bool = False        # the JSON-schema repair retry was used
     limit_headers: dict = field(default_factory=dict)
@@ -168,11 +172,11 @@ def _emit(ctx: Ctx) -> None:
         return
     ctx.emitted = True
     if ctx.extra_cost_inr:
-        # A rejected request never reached _account(): bill its helper calls here.
+        # A cache hit or a rejected request never reached _account(): bill its helper calls here.
         ctx.cost_inr += ctx.extra_cost_inr
         background.run_in_background(limits.record(ctx.key, 0, ctx.extra_cost_inr))
         ctx.extra_cost_inr = 0.0
-    background.run_in_background(limits.count(ctx.key, "bypass"))
+    background.run_in_background(limits.count(ctx.key, ctx.cache))
 
 
 async def _call(ctx: Ctx, candidates: list[ModelInfo], call, chaos: set[str], timeout_s: float | None = None):
@@ -201,7 +205,7 @@ async def _account(ctx: Ctx, candidate: ModelInfo, usage: dict) -> None:
     }
     ctx.usage["total_tokens"] = ctx.usage["prompt_tokens"] + ctx.usage["completion_tokens"]
     cost = candidate.cost_inr(usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0))
-    cost += ctx.extra_cost_inr   # the team also pays for the topic-judge calls made for it
+    cost += ctx.extra_cost_inr   # the team also pays for the embedding and topic-judge calls made for it
     ctx.extra_cost_inr = 0.0
     ctx.cost_inr += cost
     hold, ctx.hold = ctx.hold, None   # the real cost replaces the estimate
@@ -210,9 +214,9 @@ async def _account(ctx: Ctx, candidate: ModelInfo, usage: dict) -> None:
 
 def _small_model(ctx: Ctx, chaos: set[str]):
     """Build an 'ask the cheapest real model' function. The gateway uses it for
-    a yes/no judgement made on a caller's behalf: "is this about a blocked
-    topic?". It goes through the same retry/fallback/breaker path as any call,
-    and its cost is billed to the team.
+    two yes/no judgements made on a caller's behalf: "is this about a blocked
+    topic?" and "are these two questions the same?". It goes through the same
+    retry/fallback/breaker path as any call, and its cost is billed to the team.
     Returns None when only mock providers exist."""
     candidates = routing._spread_providers([
         m for m in routing._rank(list(MODELS.values()), "cheapest")
@@ -232,6 +236,18 @@ def _small_model(ctx: Ctx, chaos: set[str]):
     return ask
 
 
+async def _store_in_cache(key: KeyContext, found, response: dict, model_id: str) -> None:
+    """Write the cache entry before the response ends, so a caller who repeats
+    the question immediately gets a hit. Capped at half a second: past that the
+    write carries on in the background and the caller is not kept waiting."""
+    task = asyncio.ensure_future(cache.store(key, found, response, model_id))
+    try:
+        await asyncio.wait_for(asyncio.shield(task), timeout=0.5)
+    except asyncio.TimeoutError:
+        background._tasks.add(task)
+        task.add_done_callback(background._tasks.discard)
+
+
 def _headers(ctx: Ctx) -> dict:
     """Response headers that make the gateway's decisions visible to callers and tests."""
     headers = {
@@ -243,13 +259,19 @@ def _headers(ctx: Ctx) -> dict:
         "X-Tomato-Provider": ctx.provider or "none",
         "X-Tomato-Model": ctx.model or "none",
         "X-Tomato-Policy": ctx.policy,
+        "X-Tomato-Cache": "hit" if ctx.cache.startswith("hit") else "miss" if ctx.cache == "miss" else "bypass",
+        "X-Tomato-Cache-Kind": ctx.cache,   # hit-exact | hit-semantic | hit-verified | miss | bypass
         "X-Tomato-Fallback": "true" if ctx.fallback else "false",
         "X-Tomato-Attempts": ",".join(
             f"{a.provider}:{'skipped' if a.error.startswith('circuit open') else a.status}" for a in ctx.attempts
         ),
     }
+    headers["X-Cache"] = headers["X-Tomato-Cache"].upper()   # the CDN convention (HIT / MISS), for tools that look for it
     if ctx.repaired:
         headers["X-Tomato-Schema-Repaired"] = "true"
+    if ctx.similarity is not None:
+        # Shown on misses too: the best similarity found, so a threshold can be tuned from real traffic.
+        headers["X-Tomato-Cache-Similarity"] = f"{ctx.similarity:.4f}"
     return headers
 
 
@@ -258,7 +280,7 @@ def _metadata(ctx: Ctx) -> dict:
     cannot read response headers. OpenAI SDKs ignore fields they do not know."""
     return {
         "trace_id": ctx.trace_id, "provider": ctx.provider, "policy": ctx.policy,
-        "route": ctx.route, "fallback": ctx.fallback, "cost_inr": round(ctx.cost_inr, 6),
+        "route": ctx.route, "cache": ctx.cache, "fallback": ctx.fallback, "cost_inr": round(ctx.cost_inr, 6),
         "pii_redacted": ctx.pii, "schema_repaired": ctx.repaired,
     }
 
@@ -269,7 +291,7 @@ def _sse(payload: dict) -> str:
 
 
 def _as_stream(response: dict, include_usage: bool):
-    """Replay a complete response as an SSE stream (schema-checked output)."""
+    """Replay a complete response as an SSE stream (cache hits, schema-checked output)."""
     base = {"id": response["id"], "object": "chat.completion.chunk",
             "created": response.get("created", int(time.time())), "model": response.get("model")}
     message = response["choices"][0]["message"]
@@ -306,7 +328,7 @@ async def chat_completions(request: Request):
         _emit(ctx)
         raise
     finally:
-        # A request that was never billed (rejected before the model answered) still holds
+        # A request that was never billed (rejected, or served from cache) still holds
         # part of the budget. Give it back before the caller can send the next request.
         if ctx.hold is not None and not ctx.hold_deferred and ctx.key is not None:
             hold, ctx.hold = ctx.hold, None
@@ -365,16 +387,34 @@ async def _handle(request: Request, ctx: Ctx):
 
     # 6. Structured output: remember the schema, ask for it in the prompt.
     schema = guardrails.requested_schema(body)
+    cache_body = body  # what the cache fingerprints: before the schema instruction is added
     if schema is not None:
         problem = guardrails.schema_problem(schema)
         if problem:
             raise GatewayError(400, f"response_format schema rejected: {problem}", "invalid_request_error", "invalid_schema")
         body = guardrails.with_schema_instruction(body, schema)
 
-    # 7. Call the model. A stream with a schema is buffered: a document that is
+    # 7. Cache lookup. Chaos requests skip it: they exist to exercise the provider path.
+    found = None
+    wants_cache = (headers.get("x-tomato-cache", "").lower() not in ("off", "bypass", "skip", "no-cache")
+                   and not any(word in headers.get("cache-control", "").lower() for word in ("no-cache", "no-store")))
+    # A request that carried personal data is about one person: it is neither looked up nor stored.
+    if key.cache_enabled and wants_cache and not chaos and not ctx.pii and cache.is_cacheable(cache_body):
+        ask = _small_model(ctx, chaos)
+
+        async def same_question(stored: str, new: str) -> bool:
+            return (await ask(cache.same_question_messages(stored, new))).strip().upper().startswith("YES")
+
+        found = await cache.lookup(key, cache_body, ctx.policy, confirm=same_question if ask else None)
+        ctx.extra_cost_inr += found.embed_cost_inr
+        ctx.cache, ctx.similarity = found.kind, found.similarity
+        if found.response is not None:
+            return _serve_cached(ctx, found, include_usage)
+
+    # 8. Call the model. A stream with a schema is buffered: a document that is
     #    still arriving cannot be validated.
     if ctx.stream and schema is None:
-        return await _stream(ctx, body, candidates, chaos, include_usage)
+        return await _stream(ctx, key, body, candidates, chaos, found, include_usage)
 
     blank: dict = {}
 
@@ -401,7 +441,7 @@ async def _handle(request: Request, ctx: Ctx):
         ctx.provider, ctx.model = candidate.provider, candidate.id
     message = response["choices"][0]["message"]
 
-    # 8. Validate structured output; on failure give the model one chance to fix it.
+    # 9. Validate structured output; on failure give the model one chance to fix it.
     #    A reply that is a tool call has no content to validate yet: the JSON comes
     #    on a later turn, after the caller has run the tool.
     if schema is not None and not message.get("tool_calls"):
@@ -425,6 +465,10 @@ async def _handle(request: Request, ctx: Ctx):
 
     response["id"] = ctx.trace_id
     response["usage"] = ctx.usage  # includes the repair call, if there was one
+
+    cacheable = found is not None and response["choices"][0].get("finish_reason") == "stop" and not message.get("tool_calls")
+    if cacheable:
+        await _store_in_cache(key, found, response, candidate.id)
     _emit(ctx)
 
     if ctx.stream:
@@ -432,7 +476,21 @@ async def _handle(request: Request, ctx: Ctx):
     return JSONResponse({**response, "x_tomato": _metadata(ctx)}, headers=_headers(ctx))
 
 
-async def _stream(ctx: Ctx, body: dict, candidates: list[ModelInfo], chaos: set[str], include_usage: bool):
+def _serve_cached(ctx: Ctx, found: cache.Lookup, include_usage: bool):
+    response = copy.deepcopy(found.response)
+    response["id"] = ctx.trace_id
+    response["created"] = int(time.time())
+    # A cache hit used no provider tokens, so it reports and bills none.
+    response["usage"] = dict(ZERO_USAGE)
+    ctx.provider, ctx.model = "cache", response.get("model")
+    _emit(ctx)
+    headers = _headers(ctx)
+    if ctx.stream:
+        return StreamingResponse(_as_stream(response, include_usage), media_type="text/event-stream", headers=headers)
+    return JSONResponse({**response, "x_tomato": _metadata(ctx)}, headers=headers)
+
+
+async def _stream(ctx: Ctx, key: KeyContext, body: dict, candidates: list[ModelInfo], chaos: set[str], found, include_usage: bool):
     """Streaming with fallback.
 
     The trick: do not send the HTTP response until the first chunk WITH SUBSTANCE
@@ -463,7 +521,7 @@ async def _stream(ctx: Ctx, body: dict, candidates: list[ModelInfo], chaos: set[
     ctx.hold_deferred = True   # from here the stream owns the hold; finish() releases it via _account()
 
     text_parts: list[str] = []
-    state = {"usage": None, "done": False}
+    state = {"usage": None, "finish_reason": None, "tool_calls": False, "done": False}
 
     def absorb(chunk: dict) -> dict | None:
         """Record what a chunk tells us; return what to forward (or None)."""
@@ -471,8 +529,13 @@ async def _stream(ctx: Ctx, body: dict, candidates: list[ModelInfo], chaos: set[
         if chunk.get("usage"):
             state["usage"] = chunk["usage"]
         for choice in chunk.get("choices") or []:
-            if (choice.get("delta") or {}).get("content"):
-                text_parts.append(choice["delta"]["content"])
+            delta = choice.get("delta") or {}
+            if delta.get("content"):
+                text_parts.append(delta["content"])
+            if delta.get("tool_calls"):
+                state["tool_calls"] = True
+            if choice.get("finish_reason"):
+                state["finish_reason"] = choice["finish_reason"]
         if not chunk.get("choices") and not include_usage:
             return None  # the usage-only chunk: we always ask upstream for it, but only forward it if the caller asked
         return chunk
@@ -481,12 +544,20 @@ async def _stream(ctx: Ctx, body: dict, candidates: list[ModelInfo], chaos: set[
         if state["done"]:
             return
         state["done"] = True
+        text = "".join(text_parts)
         usage = state["usage"] or {
             # The provider never reported usage (the stream broke): estimate, so the tokens are still billed.
             "prompt_tokens": estimate_tokens(json.dumps(body.get("messages"))),
-            "completion_tokens": estimate_tokens("".join(text_parts)),
+            "completion_tokens": estimate_tokens(text),
         }
         await _account(ctx, candidate, usage)
+        if found is not None and ctx.status == 200 and state["finish_reason"] == "stop" and not state["tool_calls"] and text:
+            stored = {
+                "id": ctx.trace_id, "object": "chat.completion", "created": int(time.time()), "model": candidate.id,
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
+                "usage": ctx.usage,
+            }
+            await _store_in_cache(key, found, stored, candidate.id)
         _emit(ctx)
 
     async def generate():
@@ -519,14 +590,16 @@ async def _stream(ctx: Ctx, body: dict, candidates: list[ModelInfo], chaos: set[
 @router.get("/v1/usage")
 async def team_usage(request: Request):
     """What the calling team has used this month, live from Redis: spend against
-    budget, tokens and request count."""
+    budget, tokens, request count and the cache hit rate."""
     key = await _authenticate(request)
     used, stats = await limits.usage(key.team_id), await limits.stats(key.team_id)
+    lookups, hits = stats.get("cache_lookups", 0), stats.get("cache_hits", 0)
     return {
         "team": key.team_name,
         "spent_inr": round(used["spent_inr"], 6), "budget_inr": key.budget_inr,
         "tokens": used["tokens"], "token_budget": key.token_budget,
         "requests": stats.get("requests", 0),
+        "cache": {"lookups": lookups, "hits": hits, "hit_rate": round(hits / lookups, 4) if lookups else None},
     }
 
 

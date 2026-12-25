@@ -40,3 +40,21 @@ CREATE TABLE IF NOT EXISTS routes (
     policy  text NOT NULL,
     PRIMARY KEY (team_id, name)
 );
+
+-- ---------- semantic cache ----------
+CREATE TABLE IF NOT EXISTS semantic_cache (
+    id         bigserial PRIMARY KEY,
+    team_id    uuid NOT NULL,                       -- isolation: every lookup filters on this
+    scope      text NOT NULL,                       -- hash of everything except the last user message
+    guard      text NOT NULL,                       -- numbers / ids / names that must match exactly
+    prompt     text NOT NULL,
+    embedding  vector(1536) NOT NULL,
+    response   jsonb NOT NULL,
+    model      text NOT NULL,
+    hits       integer NOT NULL DEFAULT 0,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    expires_at timestamptz NOT NULL
+);
+-- Exact nearest-neighbour search inside one (team, scope, guard) partition. Partitions are
+-- small, so a btree to find the partition beats an approximate index that ignores the filter.
+CREATE INDEX IF NOT EXISTS semantic_cache_partition ON semantic_cache (team_id, scope, guard);

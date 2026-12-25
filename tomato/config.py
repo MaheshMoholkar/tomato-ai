@@ -63,6 +63,17 @@ class Settings:
     auth_cache_ttl_s = float(os.environ.get("AUTH_CACHE_TTL_S", "5"))
     max_body_bytes = int(os.environ.get("MAX_BODY_BYTES", str(2 * 1024 * 1024)))
 
+    # --- semantic cache ---
+    embedding_model = os.environ.get("EMBEDDING_MODEL", "text-embedding-3-small")
+    openrouter_embedding_model = os.environ.get("OPENROUTER_EMBEDDING_MODEL", "openai/text-embedding-3-small")
+    # Semantic-cache matches below this similarity must be confirmed by a small model
+    # before they are served. The default is above 1, so EVERY non-identical match is
+    # confirmed: "Delhi to Mumbai" and "Mumbai to Delhi" embed almost identically.
+    # 0 turns confirmation off (then raise the team threshold to about 0.88).
+    cache_verify_below = float(os.environ.get("CACHE_VERIFY_BELOW", "1.01"))
+    embedding_timeout_s = float(os.environ.get("EMBEDDING_TIMEOUT_S", "3"))
+    embedding_usd_per_million = float(os.environ.get("EMBEDDING_USD_PER_MILLION", "0.02"))
+
     # --- guardrails ---
     topic_judge = os.environ.get("TOPIC_JUDGE", "llm")  # "llm" or "keyword"
 

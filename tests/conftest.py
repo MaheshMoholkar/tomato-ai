@@ -9,6 +9,7 @@ os.environ.update({
     "ENABLE_MOCK_PROVIDER": "1", "ENABLE_EVAL_HOOKS": "1", "MOCK_LATENCY_MS": "1",
     "OPENAI_API_KEY": "", "ANTHROPIC_API_KEY": "", "OPENROUTER_API_KEY": "",      # never call real providers from tests
     "REDIS_KEY_PREFIX": "tomatotest:", "AUTH_CACHE_TTL_S": "0", "BACKOFF_BASE_S": "0.001", "TOPIC_JUDGE": "keyword",
+    "CACHE_VERIFY_BELOW": "0",   # no real model in tests to confirm matches, so accept by threshold alone
 })
 DEV_DB = os.environ.get("DATABASE_URL", "postgresql://tomato:tomato@localhost:5433/tomato")
 os.environ["DATABASE_URL"] = DEV_DB.rsplit("/", 1)[0] + "/tomato_test"

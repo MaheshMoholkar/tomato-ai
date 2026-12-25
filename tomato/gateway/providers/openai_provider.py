@@ -33,8 +33,9 @@ def _wrap(error: Exception, name: str) -> ProviderError:
 
 
 class OpenAIProvider:
-    def __init__(self, api_key: str, base_url: str, name: str = "openai"):
+    def __init__(self, api_key: str, base_url: str, name: str = "openai", embedding_model: str | None = None):
         self.name = name
+        self.embedding_model = embedding_model or settings.embedding_model
         # max_retries=0: the SDK must not retry behind our back. Retries,
         # backoff and fallback are the gateway's decision (see resilience.py).
         self.client = openai.AsyncOpenAI(
@@ -72,3 +73,10 @@ class OpenAIProvider:
             raise
         except Exception as error:
             raise _wrap(error, self.name) from error
+
+    async def embed(self, text: str) -> list[float]:
+        try:
+            result = await self.client.embeddings.create(model=self.embedding_model, input=text)
+        except Exception as error:
+            raise _wrap(error, self.name) from error
+        return result.data[0].embedding

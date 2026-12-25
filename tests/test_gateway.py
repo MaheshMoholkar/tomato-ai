@@ -317,7 +317,7 @@ async def test_accounting_matches_the_providers_token_counts(client, team):
     headers = await team(budget_inr=5)
     total_tokens, total_cost = 0, 0.0
     for stream in (False, True):
-        body = ask("count these tokens exactly", stream=stream, stream_options={"include_usage": True} if stream else None)
+        body = ask(f"count these tokens exactly, stream {stream}", stream=stream, stream_options={"include_usage": True} if stream else None)
         reply = await client.post(URL, json={k: v for k, v in body.items() if v is not None}, headers=headers)
         usage = json.loads(sse_events(reply.text)[-2])["usage"] if stream else reply.json()["usage"]
         model = MODELS[reply.headers["x-tomato-model"]]
@@ -348,6 +348,169 @@ async def test_limits_fail_open_when_redis_is_down(client, team, monkeypatch):
     monkeypatch.setattr(limits, "_check_script", broken)
     reply = await client.post(URL, json=ask("still served"), headers=await team(rpm=1, budget_inr=0))
     assert reply.status_code == 200
+
+
+# ------------------------------------------------------ M4 semantic cache
+async def test_cache_hits_repeat_but_never_crosses_teams(client, team):
+    mine, theirs = await team(), await team()
+    question = ask("What are the store opening hours on Sunday?")
+    assert (await client.post(URL, json=question, headers=mine)).headers["x-tomato-cache"] == "miss"
+    await background.drain()   # the cache write happens after the response
+    hit = await client.post(URL, json=question, headers=mine)
+    assert hit.headers["x-tomato-cache"] == "hit" and hit.json()["usage"]["total_tokens"] == 0
+    assert (await client.post(URL, json=question, headers=theirs)).headers["x-tomato-cache"] == "miss"
+
+
+async def test_cache_semantic_hit_and_no_wrong_answer(client, team):
+    headers = await team()
+    await db.pool().execute(   # the offline test embedder measures word overlap, so use a lower bar
+        "UPDATE teams SET cache_threshold = 0.6 WHERE id = (SELECT team_id FROM api_keys ORDER BY created_at DESC LIMIT 1)")
+    first = await client.post(URL, json=ask("what is the refund status for order 1234 please"), headers=headers)
+    await background.drain()
+    similar = await client.post(URL, json=ask("what is the refund status for order 1234 please tell me"), headers=headers)
+    assert similar.headers["x-tomato-cache"] == "hit" and float(similar.headers["x-tomato-cache-similarity"]) < 1
+    assert similar.json()["choices"][0]["message"]["content"] == first.json()["choices"][0]["message"]["content"]
+    other_order = await client.post(URL, json=ask("what is the refund status for order 1235 please"), headers=headers)
+    assert other_order.headers["x-tomato-cache"] == "miss"       # near-identical text, different order: never shared
+
+
+async def test_cache_respects_system_prompt_and_bypass_header(client, team):
+    headers = await team()
+    base = ask("Summarise our returns policy")
+    await client.post(URL, json=base, headers=headers)
+    await background.drain()
+    with_system = {**base, "messages": [{"role": "system", "content": "Answer in Hindi"}] + base["messages"]}
+    assert (await client.post(URL, json=with_system, headers=headers)).headers["x-tomato-cache"] == "miss"
+    assert (await client.post(URL, json=base, headers={**headers, "X-Tomato-Cache": "off"})).headers["x-tomato-cache"] == "bypass"
+
+
+async def test_an_immediate_repeat_is_a_cache_hit(client, team):
+    headers = await team()
+    question = ask("no waiting between these two identical questions")
+    first = await client.post(URL, json=question, headers=headers)
+    second = await client.post(URL, json=question, headers=headers)        # no drain, no sleep
+    stream = await client.post(URL, json={**ask("and the same for a stream"), "stream": True}, headers=headers)
+    again = await client.post(URL, json=ask("and the same for a stream"), headers=headers)
+    assert (first.headers["x-tomato-cache"], second.headers["x-tomato-cache"]) == ("miss", "hit")
+    assert stream.status_code == 200 and again.headers["x-tomato-cache"] == "hit"
+
+
+async def test_cached_and_buffered_answers_replay_in_several_chunks(client, team):
+    headers = await team()
+    question = ask("please stream this cached answer back to me in pieces")
+    await client.post(URL, json=question, headers=headers)
+    await background.drain()
+    replay = await client.post(URL, json={**question, "stream": True}, headers=headers)
+    assert replay.headers["x-cache"] == "HIT"
+    deltas = [json.loads(e)["choices"][0]["delta"].get("content") for e in sse_events(replay.text)[:-1]]
+    assert len([d for d in deltas if d]) > 1 and "".join(d or "" for d in deltas).startswith("[mock-a] You said")
+
+
+async def test_uncertain_cache_matches_need_a_model_to_confirm(client, team, monkeypatch):
+    from tomato.config import settings
+    from tomato.gateway import chat
+    monkeypatch.setattr(settings, "cache_verify_below", 0.97)
+    headers = await team()
+    await db.pool().execute(
+        "UPDATE teams SET cache_threshold = 0.5 WHERE id = (SELECT team_id FROM api_keys ORDER BY created_at DESC LIMIT 1)")
+    await client.post(URL, json=ask("how do i change the delivery address for my order"), headers=headers)
+    await background.drain()
+    base = "how do i change the delivery address for my order"
+
+    def judge(answer):
+        async def ask_model(messages):
+            return answer
+        return lambda ctx, chaos: ask_model
+
+    async def kind(text):
+        await background.drain()
+        return (await client.post(URL, json=ask(text), headers=headers)).headers["x-tomato-cache-kind"]
+
+    monkeypatch.setattr(chat, "_small_model", lambda ctx, chaos: None)     # no model available: fail safe
+    assert await kind(base + " today") == "miss"
+    monkeypatch.setattr(chat, "_small_model", judge("NO"))                 # the model says they differ
+    assert await kind(base + " tomorrow") == "miss"
+    monkeypatch.setattr(chat, "_small_model", judge("YES"))                # the model confirms
+    assert await kind(base + " please") == "hit-verified"
+    assert await kind(base) == "hit-exact"                                 # identical text never needs a model
+
+
+async def test_requests_carrying_personal_data_are_never_cached(client, team):
+    headers = await team()
+    for _ in range(2):
+        reply = await client.post(URL, json=ask("my number is 9876543210, what are your hours?"), headers=headers)
+        await background.drain()
+        assert reply.headers["x-tomato-cache"] == "bypass"
+
+
+async def test_standard_cache_control_header_opts_out(client, team):
+    headers = await team()
+    await client.post(URL, json=ask("standard opt out"), headers=headers)
+    await background.drain()
+    assert (await client.post(URL, json=ask("standard opt out"), headers={**headers, "Cache-Control": "no-cache"})).headers["x-tomato-cache"] == "bypass"
+    assert (await client.post(URL, json=ask("standard opt out"), headers=headers)).headers["x-tomato-cache"] == "hit"
+
+
+async def test_usage_endpoint_reports_spend_and_hit_rate(client, team):
+    headers = await team(budget_inr=5)
+    for _ in range(2):
+        await client.post(URL, json=ask("count me twice"), headers=headers)
+        await background.drain()
+    usage = (await client.get("/v1/usage", headers=headers)).json()
+    assert usage["requests"] == 2 and usage["budget_inr"] == 5 and usage["spent_inr"] > 0 and usage["tokens"] > 0
+    assert usage["cache"] == {"lookups": 2, "hits": 1, "hit_rate": 0.5}
+
+
+async def test_holds_are_released_by_cache_hits_and_rejections(client, team):
+    headers = await team(budget_inr=5, blocked_topics=["gambling"])
+    team_id = await db.pool().fetchval("SELECT team_id FROM api_keys ORDER BY created_at DESC LIMIT 1")
+    await client.post(URL, json=ask("held then billed"), headers=headers)             # normal: record() drops it
+    await background.drain()
+    await client.post(URL, json=ask("held then billed"), headers=headers)             # cache hit
+    await client.post(URL, json=ask("gambling tips"), headers=headers)                # rejected by policy
+    await client.post(URL, json=ask("streamed", stream=True), headers=headers)        # live stream
+    assert await kv.client().zcard(limits.holds_key(str(team_id))) == 0
+
+
+async def test_a_cache_hit_costs_nothing_and_calls_no_provider(client, team):
+    headers = await team(budget_inr=5)
+    first = await client.post(URL, json=ask("what are your opening hours"), headers=headers)
+    await background.drain()
+    calls = PROVIDERS["mock-a"].calls
+    again = await client.post(URL, json=ask("what are your opening hours"), headers=headers)
+    assert again.headers["x-tomato-cache-kind"] == "hit-exact" and PROVIDERS["mock-a"].calls == calls
+    assert again.json()["usage"] == {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    assert again.json()["choices"] == first.json()["choices"] and again.json()["id"] != first.json()["id"]
+    await background.drain()
+    assert (await client.get("/v1/usage", headers=headers)).json()["tokens"] == first.json()["usage"]["total_tokens"]
+
+
+async def test_threshold_and_ttl_are_per_team_settings(client, team):
+    headers = await team()
+    context = await auth.lookup(headers["Authorization"].removeprefix("Bearer "))
+    await db.pool().execute("UPDATE teams SET cache_threshold = 0.999, cache_ttl_s = 1 WHERE id = $1::uuid", context.team_id)
+    auth.forget_cache()
+    await client.post(URL, json=ask("how do I track my food order today"), headers=headers)
+    await background.drain()
+    near = await client.post(URL, json=ask("how do I track my food order today please"), headers=headers)
+    assert near.headers["x-tomato-cache"] == "miss"            # similar, but under this team's strict threshold
+    assert float(near.headers["x-tomato-cache-similarity"]) < 0.999
+    await asyncio.sleep(1.2)
+    expired = await client.post(URL, json=ask("how do I track my food order today"), headers=headers)
+    assert expired.headers["x-tomato-cache"] == "miss"         # both tiers have expired
+
+
+async def test_tool_conversations_and_disabled_teams_bypass_the_cache(client, team):
+    headers = await team()
+    for _ in range(2):
+        reply = await client.post(URL, json=ask("where is ORD-1001", tools=TOOLS), headers=headers)
+        assert reply.headers["x-tomato-cache"] == "bypass"
+    context = await auth.lookup(headers["Authorization"].removeprefix("Bearer "))
+    await db.pool().execute("UPDATE teams SET cache_enabled = false WHERE id = $1::uuid", context.team_id)
+    auth.forget_cache()
+    for _ in range(2):
+        reply = await client.post(URL, json=ask("the same plain question"), headers=headers)
+        assert reply.headers["x-tomato-cache"] == "bypass"
 
 
 # --------------------------------------------------------- M5 guardrails

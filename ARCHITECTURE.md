@@ -2,7 +2,7 @@
 
 Tomato AI Platform is five small services around two stores. One of them, the gateway, is on the path of every LLM request. The others exist so the gateway never has to wait for them.
 
-> **This is the design the code is being built to.** So far the gateway authenticates, enforces rate limits and budgets, redacts PII, applies blocked topics, routes by policy, calls providers with retry, fallback and a circuit breaker, validates structured output and records usage: every step of the hot path below except 3 (prompt registry), 7 (cache) and 11 (traces). The README's feature status has the detail. Sections are corrected as each part lands, and measured numbers are added only once the code that produces them is in the repository.
+> **This is the design the code is being built to.** So far the gateway authenticates, enforces rate limits and budgets, redacts PII, applies blocked topics, routes by policy, calls providers with retry, fallback and a circuit breaker, validates structured output and records usage: every step of the hot path below except 3 (prompt registry) and the trace in 11. The cache is built; its lookup and store run as described. The README's feature status has the detail. Sections are corrected as each part lands, and measured numbers are added only once the code that produces them is in the repository.
 
 ## Diagram
 
@@ -70,7 +70,7 @@ For streams, the HTTP response is not started until a provider has produced its 
 
 ## Data model
 
-The definitions live in [schema.sql](tomato/schema.sql). `teams`, `api_keys` and `routes` exist today; the rest are planned.
+The definitions live in [schema.sql](tomato/schema.sql). `teams`, `api_keys`, `routes` and `semantic_cache` exist today; the rest are planned.
 
 | Table | Purpose | Key points |
 | --- | --- | --- |
@@ -81,7 +81,7 @@ The definitions live in [schema.sql](tomato/schema.sql). `teams`, `api_keys` and
 | `eval_datasets`, `eval_items` | Eval inputs and expected answers | |
 | `eval_runs`, `eval_results` | The job queue and the result grid | Claimed with `FOR UPDATE SKIP LOCKED` |
 | `traces` | One row per request | Primary key is the completion id the caller received. Redacted request and response |
-| `semantic_cache` | Cached answers with embeddings | Partitioned logically by team |
+| `semantic_cache` | Cached answers with embeddings | Partitioned logically by `(team_id, scope, guard)` |
 | `orders`, `refunds` | Mock data for the refund agent | `refunds.order_id` is UNIQUE, which makes refunds idempotent |
 
 Planned Redis keys, all under one prefix (see `kv.k`):
@@ -124,6 +124,10 @@ Each row is a decision that could reasonably have gone the other way.
 | Trace delivery | At-least-once queue + idempotent insert | Traces are dropped if the worker is down long enough to fill the stream cap | The gateway must never block on, or fail because of, telemetry |
 | Trace store | Postgres | Query speed at very large volume | One database to run; fine at this scale; swap later behind the same queue |
 | Eval job queue | A Postgres table, polled | Sub-second pickup | No extra moving part; `SKIP LOCKED` makes it safe |
+| Vector search | Exact scan within a `(team, scope, guard)` partition | Speed on one very large partition | Approximate indexes can skip rows under a filter; exact is always right and partitions are small |
+| Cache guard | Numbers, ids and negation must match exactly before similarity is considered | Questions that differ only in number formatting miss | Deterministic, free, and catches the case embeddings are worst at (order 1234 vs 1235) without a model call |
+| Cache matching | A similarity floor, then a small model confirms every match that is not identical text | A short model call per uncertain candidate, even rejected ones | Paraphrases and different questions overlap in similarity, so no threshold alone is safe. Embeddings propose; a model disposes |
+| Cache write | Awaited before the response ends, capped at half a second | A few milliseconds on a miss | A caller who repeats a question immediately gets a hit |
 | Structured output | Prompt instruction + validate + one repair | Providers' native constrained decoding | Works identically on every provider |
 | Schema + stream | Buffer, validate, then replay as a stream | Token-by-token streaming for schema requests | Cannot validate a document that is still arriving |
 | PII redaction | One-way: the provider sees `[PHONE]` and so does the caller | A reply that could address the customer by their own details (the reversible design: restore values on the way back) | Nothing downstream ever holds the original, which is simple to reason about and to prove in a test |
