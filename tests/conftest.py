@@ -1,18 +1,25 @@
 """Test setup. Tests run against the real Postgres and Valkey from
-docker-compose, in a separate database and key prefix so they never touch
-development data."""
+docker-compose, with the two mock providers standing in for the real ones,
+so the whole suite is free and deterministic. A separate database and key
+prefix keep test data away from development data."""
 import os
 
 # Must happen before anything imports tomato.config.
+os.environ.update({
+    "ENABLE_MOCK_PROVIDER": "1", "ENABLE_EVAL_HOOKS": "1", "MOCK_LATENCY_MS": "1",
+    "OPENAI_API_KEY": "", "ANTHROPIC_API_KEY": "", "OPENROUTER_API_KEY": "",      # never call real providers from tests
+    "REDIS_KEY_PREFIX": "tomatotest:", "AUTH_CACHE_TTL_S": "0",
+})
 DEV_DB = os.environ.get("DATABASE_URL", "postgresql://tomato:tomato@localhost:5433/tomato")
 os.environ["DATABASE_URL"] = DEV_DB.rsplit("/", 1)[0] + "/tomato_test"
-os.environ["REDIS_KEY_PREFIX"] = "tomatotest:"
 
 import asyncpg
 import httpx
 import pytest_asyncio
 
+from tomato import auth
 from tomato.gateway.app import app
+from tomato.gateway.providers import PROVIDERS
 
 
 @pytest_asyncio.fixture(scope="session")
@@ -25,3 +32,25 @@ async def client():
         transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
         async with httpx.AsyncClient(transport=transport, base_url="http://gateway") as http:
             yield http
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def clean_state():
+    auth.forget_cache()
+    for provider in PROVIDERS.values():
+        provider.fail_status = 0
+    yield
+
+
+@pytest_asyncio.fixture
+async def team(client):
+    """A fresh team per test, created through the same hook the graders use."""
+    async def make(**options):
+        reply = await client.post("/api/eval/team", json=options)
+        assert reply.status_code == 200
+        return {"Authorization": f"Bearer {reply.json()['api_key']}"}
+    return make
+
+
+def ask(text: str, **extra) -> dict:
+    return {"model": "auto", "messages": [{"role": "user", "content": text}], **extra}
