@@ -2,7 +2,7 @@
 
 An internal LLM gateway for a company where many product teams call several LLM providers directly. One OpenAI-compatible API in front of the providers, with routing, fallbacks, caching, guardrails, budgets, a prompt registry, evals and tracing, plus a reference refund-resolution agent that runs on it.
 
-> **Status: work in progress.** M1 to M5 (gateway API, routing and resilience, budgets and rate limits, semantic cache, guardrails) are built and tested on mock providers; the other requirements are not started. See [Feature status](#feature-status) for exactly what has been run and how. The design is in [ARCHITECTURE.md](ARCHITECTURE.md).
+> **Status: work in progress.** M1 to M6 (gateway API, routing and resilience, budgets and rate limits, semantic cache, guardrails, prompt registry and evals) are built and tested on mock providers; M7, M8 and the deployment are not started. See [Feature status](#feature-status) for exactly what has been run and how. The design is in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## The problem
 
@@ -17,10 +17,10 @@ An internal LLM gateway for a company where many product teams call several LLM 
 
 | Service | Role | Status |
 | --- | --- | --- |
-| Gateway (data plane) | OpenAI-compatible API, streaming and tool calls, on the hot path | M1 and M2 built |
-| Control plane + admin UI | Teams, API keys, budgets, routing policies, prompt registry | Not started |
+| Gateway (data plane) | OpenAI-compatible API, streaming and tool calls, on the hot path | Built (M1 to M5) |
+| Control plane + admin UI | Teams, API keys, budgets, routing policies, prompt registry | Admin API for prompts, datasets and evals. Teams, keys and the UI are not started |
 | Trace worker | Gateway → queue → trace store, never blocks a request | Not started |
-| Eval runner | Background jobs comparing prompt versions and models | Not started |
+| Eval runner | Background jobs comparing prompt versions and models | Built |
 | Reference app | Refund-resolution agent that reaches LLMs only through the gateway | Not started |
 
 ## Stack
@@ -36,6 +36,10 @@ cp .env.example .env        # then add ANTHROPIC_API_KEY and OPENROUTER_API_KEY 
 uv sync
 docker compose up -d --wait
 uv run uvicorn tomato.gateway.app:app --port 8080
+
+# in two more terminals, for the prompt registry and evals
+uv run uvicorn tomato.control.app:app --port 8081
+uv run python -m tomato.workers.eval_runner
 ```
 
 **Without provider keys:** set `ENABLE_MOCK_PROVIDER=1` in `.env`. Two fake providers (`mock-a`, `mock-b`) answer instantly and for free. They are what the test suite uses, and they do not count toward the brief's "2 real providers". Next to a real provider, the mocks are only reachable by naming a mock model.
@@ -138,6 +142,43 @@ The threshold (`cache_threshold`), lifetime (`cache_ttl_s`) and an on/off switch
 
 **JSON-schema output.** With `response_format: {"type": "json_schema", ...}` the schema is added to the prompt, the answer is validated, and on failure the model gets one repair attempt with the validation errors. Still invalid is a 422 `schema_validation_failed`, never bad data. A streamed request with a schema is buffered, validated, then replayed as a stream. An unusable schema is rejected with a 400 before any model call.
 
+## Prompt registry and evals
+
+**Registry.** A prompt has numbered versions that are never edited in place, and one pointer to the live version. Instead of hard-coding its system prompt, a caller sends:
+
+```json
+{"model": "auto", "prompt": {"name": "refund-classifier", "variables": {"company": "Tomato"}},
+ "messages": [{"role": "user", "content": "The restaurant cancelled my order."}]}
+```
+
+The gateway looks up the live version, fills in the `{{variables}}` and puts the result first as the system message. `X-Tomato-Prompt` on the response says which version served, for example `refund-classifier@1`. A missing variable is a 400; `"version": 2` pins a specific version.
+
+**Promote without a deploy.** Promotion is one `UPDATE` of the live pointer. Gateways cache prompts for 5 seconds, so every app picks up the new version within that time, with no restart.
+
+**Evals.** A run is a grid: every dataset item × every prompt version × every model. Each cell is a real request through the gateway (with the cache off and fallback off, so it measures that model), scored against the item's expected answer. The report gives accuracy, average and p95 latency, and cost per (version, model).
+
+The admin API is on the control plane and needs `Authorization: Bearer $ADMIN_TOKEN`:
+
+| Call | Does |
+| --- | --- |
+| `POST /admin/api/prompts` `{name, template, note}` | Creates a prompt or adds a version. The first version goes live; later ones must be promoted |
+| `POST /admin/api/prompts/{name}/promote` `{version}` | Makes a version live |
+| `POST /admin/api/datasets` `{name, items: [{input, variables, expected}]}` | Adds eval items |
+| `POST /admin/api/evals` `{dataset, prompt, versions, models, scorer}` | Queues a run for the eval runner |
+| `GET /admin/api/evals/{id}` | The comparison table and per-item results |
+
+On first start the control plane seeds a `refund-classifier` prompt with two versions and a `refund-tickets` dataset of 14 labelled tickets:
+
+```bash
+ADMIN='Authorization: Bearer tomato-admin'
+RUN=$(curl -s -X POST localhost:8081/admin/api/evals -H "$ADMIN" -H 'Content-Type: application/json' \
+  -d '{"dataset":"refund-tickets","prompt":"refund-classifier","versions":[1,2],"models":["claude-haiku-5-5","openai/gpt-6-luna"]}' \
+  | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+curl -s localhost:8081/admin/api/evals/$RUN -H "$ADMIN"          # summary: accuracy, latency, cost per version and model
+curl -s -X POST localhost:8081/admin/api/prompts/refund-classifier/promote -H "$ADMIN" \
+  -H 'Content-Type: application/json' -d '{"version": 2}'        # make the winner live
+```
+
 ## Fixed contracts
 
 The brief's automated tests call these, so they must be kept exactly.
@@ -161,7 +202,7 @@ The brief's automated tests call these, so they must be kept exactly.
 | M3 | Budgets and rate limits: per-team token and ₹ budgets, per-key RPM, clear 429s, accurate usage accounting | Built. Passes its tests on the mock providers: per-key rate limit with `Retry-After`, ₹ and token budgets, holds under a concurrent burst, streamed usage billed, spend equal to the provider's token counts. Not yet run against real providers from this repository |
 | M4 | Semantic cache: embedding-based, configurable threshold and TTL, isolated per team, hit-rate metric | Built. Passes its tests with a stand-in embedder (it measures word overlap, not meaning): exact and similar hits, per-team isolation, per-team threshold and TTL, hit rate, no hit across different numbers or system prompts. Real embeddings and the model confirmation step have not been run from this repository |
 | M5 | Guardrails: PII redaction (phone, email, Aadhaar, PAN), blocked topics, JSON-schema validation with one repair retry | Built. Passes its tests on the mock providers: the four PII patterns in messages, tool results and tool-call arguments; blocked topics by keyword and word list; schema validation, one repair, 422 when unrepairable. The model-based topic judge needs a real provider and has not been run from this repository |
-| M6 | Prompt registry and evals: versioned prompts, eval datasets, v1 vs v2 across 2 models, promote without deploy | Not started |
+| M6 | Prompt registry and evals: versioned prompts, eval datasets, v1 vs v2 across 2 models, promote without deploy | Built. Passes its tests on the mock providers: immutable versions, variables, promotion picked up without a restart, an eval run of 2 versions × 2 models end to end with accuracy, latency and cost per cell. Accuracy on mocks is meaningless; a run on real models has not been done from this repository. There is no UI yet, only the admin API |
 | M7 | Observability: a trace per request (route, provider, tokens, ₹, latency, cache hit, fallback); dashboard with p50/p95 latency, error rate and spend by team | Not started |
 | M8 | Reference agent: refund agent with tools on a mock orders database, traces visible | Not started |
 | G1 | Admin UI for teams, keys, budgets and policies | Not started |
@@ -175,6 +216,10 @@ The brief's automated tests call these, so they must be kept exactly.
 config/
   models.json      the model catalog: provider, tier, price, per-model parameters
 tomato/
+  seed.py          demo prompts and an eval dataset, inserted once
+  control/app.py   the control plane: admin API for prompts, datasets and evals
+  workers/
+    eval_runner.py claims queued eval runs and executes them through the gateway
   config.py        every setting, read from the environment in one place
   db.py            Postgres pool and schema migration
   kv.py            Redis client and key prefixing
@@ -186,6 +231,7 @@ tomato/
     chat.py        POST /v1/chat/completions, the hot path
     limits.py      rate limit and budget check in one Redis script; usage accounting
     guardrails.py  PII redaction, blocked topics, JSON-schema validation and repair
+    prompts.py     resolves and renders registry prompts on the hot path
     cache.py       the semantic cache: scope, guard, similarity, confirmation
     embeddings.py  text -> vector, with a stand-in for runs without a provider
     router.py      policy -> ordered list of candidate models
@@ -199,7 +245,7 @@ tests/             run against real Postgres and Valkey
 
 ## Test logins
 
-There is no deployment yet. Locally, a team key comes from `POST /api/eval/team` (see [Run it](#run-it)).
+There is no deployment yet. Locally, a team key comes from `POST /api/eval/team` (see [Run it](#run-it)), and the admin API takes the token in `ADMIN_TOKEN` (`tomato-admin` by default).
 
 ## AI usage log
 

@@ -2,7 +2,7 @@
 
 Tomato AI Platform is five small services around two stores. One of them, the gateway, is on the path of every LLM request. The others exist so the gateway never has to wait for them.
 
-> **This is the design the code is being built to.** So far the gateway authenticates, enforces rate limits and budgets, redacts PII, applies blocked topics, routes by policy, calls providers with retry, fallback and a circuit breaker, validates structured output and records usage: every step of the hot path below except 3 (prompt registry) and the trace in 11. The cache is built; its lookup and store run as described. The README's feature status has the detail. Sections are corrected as each part lands, and measured numbers are added only once the code that produces them is in the repository.
+> **This is the design the code is being built to.** So far the gateway authenticates, enforces rate limits and budgets, redacts PII, applies blocked topics, routes by policy, calls providers with retry, fallback and a circuit breaker, validates structured output and records usage: every step of the hot path below except the trace in step 11. The control plane has its admin API for prompts, datasets and evals, and the eval runner is built; the trace worker, the dashboard and the reference agent are not. The README's feature status has the detail. Sections are corrected as each part lands, and measured numbers are added only once the code that produces them is in the repository.
 
 ## Diagram
 
@@ -70,7 +70,7 @@ For streams, the HTTP response is not started until a provider has produced its 
 
 ## Data model
 
-The definitions live in [schema.sql](tomato/schema.sql). `teams`, `api_keys`, `routes` and `semantic_cache` exist today; the rest are planned.
+The definitions live in [schema.sql](tomato/schema.sql). Every table below exists today except `traces`, `orders` and `refunds`.
 
 | Table | Purpose | Key points |
 | --- | --- | --- |
@@ -124,6 +124,9 @@ Each row is a decision that could reasonably have gone the other way.
 | Trace delivery | At-least-once queue + idempotent insert | Traces are dropped if the worker is down long enough to fill the stream cap | The gateway must never block on, or fail because of, telemetry |
 | Trace store | Postgres | Query speed at very large volume | One database to run; fine at this scale; swap later behind the same queue |
 | Eval job queue | A Postgres table, polled | Sub-second pickup | No extra moving part; `SKIP LOCKED` makes it safe |
+| Prompt versions | Immutable rows; "promote" moves one pointer | Editing a prompt in place | An eval result stays reproducible, and a rollback is the same one-row update as a promotion |
+| Evals go through the gateway | Each eval cell is an ordinary request with an internal team's key | A direct, cheaper path to the providers | Evals are limited, billed and (later) traced like any other team, and they measure what callers actually get |
+| Eval isolation | Cache off and fallback off for eval requests | Resilience during a run | A cached or fallen-back answer would be scored against the wrong model |
 | Vector search | Exact scan within a `(team, scope, guard)` partition | Speed on one very large partition | Approximate indexes can skip rows under a filter; exact is always right and partitions are small |
 | Cache guard | Numbers, ids and negation must match exactly before similarity is considered | Questions that differ only in number formatting miss | Deterministic, free, and catches the case embeddings are worst at (order 1234 vs 1235) without a model call |
 | Cache matching | A similarity floor, then a small model confirms every match that is not identical text | A short model call per uncertain candidate, even rejected ones | Paraphrases and different questions overlap in similarity, so no threshold alone is safe. Embeddings propose; a model disposes |

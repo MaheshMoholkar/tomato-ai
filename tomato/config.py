@@ -77,6 +77,10 @@ class Settings:
     # --- guardrails ---
     topic_judge = os.environ.get("TOPIC_JUDGE", "llm")  # "llm" or "keyword"
 
+    # --- service wiring ---
+    admin_token = os.environ.get("ADMIN_TOKEN", "tomato-admin")
+    gateway_url = os.environ.get("GATEWAY_URL", "http://localhost:8080")
+
     # --- the brief's test hooks ---
     enable_eval_hooks = _flag("ENABLE_EVAL_HOOKS")
     # Teams created through the unauthenticated eval hook get this budget when they ask for none,

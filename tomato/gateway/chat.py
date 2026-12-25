@@ -2,12 +2,12 @@
 
 Read `_handle()` first. It is the whole request pipeline in order:
 
-    authenticate -> parse -> route -> rate limit & budget -> PII redaction
-    -> blocked topics -> cache lookup -> provider call (with fallback)
+    authenticate -> rate limit & budget -> prompt registry -> PII redaction
+    -> blocked topics -> route -> cache lookup -> provider call (with fallback)
     -> schema check -> account usage -> respond -> [cache write]
 
 Everything in square brackets happens after the caller has its answer.
-Later steps (prompt registry, tracing) slot in as they are built.
+Tracing slots in at the end when it is built.
 """
 import asyncio
 import copy
@@ -25,7 +25,7 @@ from tomato import auth
 from tomato.auth import KeyContext
 from tomato.catalog import MODELS, ModelInfo
 from tomato.config import settings
-from tomato.gateway import background, cache, guardrails, limits, resilience, router as routing
+from tomato.gateway import background, cache, guardrails, limits, prompts, resilience, router as routing
 from tomato.gateway.errors import GatewayError
 from tomato.gateway.providers import PROVIDERS
 from tomato.gateway.providers.base import ProviderError, estimate_tokens
@@ -46,6 +46,7 @@ class Ctx:
     policy: str = ""
     requested_model: str = ""
     stream: bool = False
+    prompt_ref: str | None = None
     cache: str = "bypass"
     attempts: list = field(default_factory=list)
     provider: str | None = None
@@ -267,6 +268,8 @@ def _headers(ctx: Ctx) -> dict:
         ),
     }
     headers["X-Cache"] = headers["X-Tomato-Cache"].upper()   # the CDN convention (HIT / MISS), for tools that look for it
+    if ctx.prompt_ref:
+        headers["X-Tomato-Prompt"] = ctx.prompt_ref   # name@version of the registry prompt that was applied
     if ctx.repaired:
         headers["X-Tomato-Schema-Repaired"] = "true"
     if ctx.similarity is not None:
@@ -281,7 +284,7 @@ def _metadata(ctx: Ctx) -> dict:
     return {
         "trace_id": ctx.trace_id, "provider": ctx.provider, "policy": ctx.policy,
         "route": ctx.route, "cache": ctx.cache, "fallback": ctx.fallback, "cost_inr": round(ctx.cost_inr, 6),
-        "pii_redacted": ctx.pii, "schema_repaired": ctx.repaired,
+        "prompt": ctx.prompt_ref, "pii_redacted": ctx.pii, "schema_repaired": ctx.repaired,
     }
 
 
@@ -368,7 +371,10 @@ async def _handle(request: Request, ctx: Ctx):
     # 3. Rate limit and budget: one Redis round trip. Raises 429.
     ctx.limit_headers, ctx.hold = await limits.check(key, _estimate_cost_inr(body, candidates[0]))
 
-    # 4. PII redaction. From here on, the only copy of the request in memory is
+    # 4. Prompt registry: expand {"prompt": {...}} into a system message.
+    body, ctx.prompt_ref = await prompts.apply(body)
+
+    # 5. PII redaction. From here on, the only copy of the request in memory is
     #    the redacted one, so nothing downstream (provider, logs) can leak it.
     body["messages"], ctx.pii = guardrails.redact_messages(body["messages"])
     if body.get("user"):
@@ -376,7 +382,7 @@ async def _handle(request: Request, ctx: Ctx):
         # email or phone number there, so the provider gets a stable one-way hash instead.
         body["user"] = "u_" + hashlib.sha256(f"{key.team_id}:{body['user']}".encode()).hexdigest()[:24]
 
-    # 5. Blocked topics.
+    # 6. Blocked topics.
     if key.blocked_topics:
         topic = await guardrails.blocked_topic(
             guardrails.recent_user_text(body["messages"]), key.blocked_topics, _small_model(ctx, chaos)
@@ -385,7 +391,7 @@ async def _handle(request: Request, ctx: Ctx):
             raise GatewayError(400, f"This request was blocked by your team's content policy (blocked topic: {topic}).",
                                "content_policy_violation", "blocked_topic")
 
-    # 6. Structured output: remember the schema, ask for it in the prompt.
+    # 7. Structured output: remember the schema, ask for it in the prompt.
     schema = guardrails.requested_schema(body)
     cache_body = body  # what the cache fingerprints: before the schema instruction is added
     if schema is not None:
@@ -394,7 +400,7 @@ async def _handle(request: Request, ctx: Ctx):
             raise GatewayError(400, f"response_format schema rejected: {problem}", "invalid_request_error", "invalid_schema")
         body = guardrails.with_schema_instruction(body, schema)
 
-    # 7. Cache lookup. Chaos requests skip it: they exist to exercise the provider path.
+    # 8. Cache lookup. Chaos requests skip it: they exist to exercise the provider path.
     found = None
     wants_cache = (headers.get("x-tomato-cache", "").lower() not in ("off", "bypass", "skip", "no-cache")
                    and not any(word in headers.get("cache-control", "").lower() for word in ("no-cache", "no-store")))
@@ -411,7 +417,7 @@ async def _handle(request: Request, ctx: Ctx):
         if found.response is not None:
             return _serve_cached(ctx, found, include_usage)
 
-    # 8. Call the model. A stream with a schema is buffered: a document that is
+    # 9. Call the model. A stream with a schema is buffered: a document that is
     #    still arriving cannot be validated.
     if ctx.stream and schema is None:
         return await _stream(ctx, key, body, candidates, chaos, found, include_usage)
@@ -441,7 +447,7 @@ async def _handle(request: Request, ctx: Ctx):
         ctx.provider, ctx.model = candidate.provider, candidate.id
     message = response["choices"][0]["message"]
 
-    # 9. Validate structured output; on failure give the model one chance to fix it.
+    # 10. Validate structured output; on failure give the model one chance to fix it.
     #    A reply that is a tool call has no content to validate yet: the JSON comes
     #    on a later turn, after the caller has run the tool.
     if schema is not None and not message.get("tool_calls"):

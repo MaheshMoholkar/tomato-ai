@@ -121,3 +121,21 @@ async def create_team(
         )
     return {"team_id": str(team_id), "team": name, "api_key": key}
 
+
+async def internal_key(team_name: str, policy: str = "cheapest") -> str:
+    """Give an internal service (eval runner, refund agent) its own team and a
+    fresh key at startup. Internal services go through the gateway like any
+    other team, so they are traced, limited and billed the same way."""
+    key = new_key()
+    async with db.pool().acquire() as conn, conn.transaction():
+        team_id = await conn.fetchval(
+            """INSERT INTO teams (name, default_policy) VALUES ($1, $2)
+               ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name RETURNING id""",
+            team_name, policy,
+        )
+        await conn.execute("DELETE FROM api_keys WHERE team_id = $1 AND name = 'internal'", team_id)
+        await conn.execute(
+            "INSERT INTO api_keys (team_id, name, key_hash, key_prefix) VALUES ($1, 'internal', $2, $3)",
+            team_id, hash_key(key), key[:10],
+        )
+    return key

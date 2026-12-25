@@ -19,7 +19,7 @@ import httpx
 import pytest_asyncio
 
 from tomato import auth
-from tomato.gateway import breaker, router
+from tomato.gateway import breaker, prompts, router
 from tomato.gateway.app import app
 from tomato.gateway.providers import PROVIDERS
 
@@ -41,6 +41,7 @@ async def clean_state():
     breaker.reset_all()
     router._latency_ms.clear()
     auth.forget_cache()
+    prompts.forget_cache()
     for provider in PROVIDERS.values():
         provider.fail_status = 0
     yield
