@@ -10,6 +10,7 @@ dependencies = [
     "redis>=5.2",
     "openai>=1.60",
     "anthropic>=0.50",
+    "jsonschema>=4.23",
 ]
 
 [dependency-groups]

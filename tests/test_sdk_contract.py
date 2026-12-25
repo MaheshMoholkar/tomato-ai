@@ -106,6 +106,13 @@ async def test_sdk_retries_a_rate_limit_but_not_a_spent_budget(sdk, team):
     assert len(seen) == 1
 
 
+async def test_sdk_raises_a_typed_error_for_a_blocked_topic(sdk):
+    blocked = await sdk(blocked_topics=["gambling"])
+    with pytest.raises(openai.BadRequestError) as caught:
+        await blocked.chat.completions.create(model="auto", messages=[{"role": "user", "content": "gambling tips"}])
+    assert caught.value.code == "blocked_topic"
+
+
 async def test_sdk_lists_models(sdk):
     client = await sdk()
     assert "auto" in [model.id async for model in client.models.list()]

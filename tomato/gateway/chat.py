@@ -2,12 +2,14 @@
 
 Read `_handle()` first. It is the whole request pipeline in order:
 
-    authenticate -> parse -> route -> rate limit & budget
-    -> provider call (with fallback) -> account usage -> respond
+    authenticate -> parse -> route -> rate limit & budget -> PII redaction
+    -> blocked topics -> provider call (with fallback) -> schema check
+    -> account usage -> respond
 
-Later steps (guardrails, cache, tracing) slot in between these as they are
-built.
+Later steps (prompt registry, cache, tracing) slot in between these as they
+are built.
 """
+import hashlib
 import json
 import re
 import time
@@ -21,7 +23,7 @@ from tomato import auth
 from tomato.auth import KeyContext
 from tomato.catalog import MODELS, ModelInfo
 from tomato.config import settings
-from tomato.gateway import background, limits, resilience, router as routing
+from tomato.gateway import background, guardrails, limits, resilience, router as routing
 from tomato.gateway.errors import GatewayError
 from tomato.gateway.providers import PROVIDERS
 from tomato.gateway.providers.base import ProviderError, estimate_tokens
@@ -29,6 +31,7 @@ from tomato.gateway.providers.base import ProviderError, estimate_tokens
 router = APIRouter()
 
 ZERO_USAGE = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+REPLAY_CHUNK_CHARS = 24
 
 
 @dataclass
@@ -47,6 +50,9 @@ class Ctx:
     status: int = 200
     usage: dict = field(default_factory=lambda: dict(ZERO_USAGE))
     cost_inr: float = 0.0
+    extra_cost_inr: float = 0.0   # guardrail calls made on the caller's behalf, not yet billed
+    pii: dict = field(default_factory=dict)
+    repaired: bool = False        # the JSON-schema repair retry was used
     limit_headers: dict = field(default_factory=dict)
     hold: str | None = None       # budget hold placed at admission; released when the request ends
     hold_deferred: bool = False   # True while a live stream is still running (it releases at its end)
@@ -161,6 +167,11 @@ def _emit(ctx: Ctx) -> None:
     if ctx.emitted or ctx.key is None:
         return
     ctx.emitted = True
+    if ctx.extra_cost_inr:
+        # A rejected request never reached _account(): bill its helper calls here.
+        ctx.cost_inr += ctx.extra_cost_inr
+        background.run_in_background(limits.record(ctx.key, 0, ctx.extra_cost_inr))
+        ctx.extra_cost_inr = 0.0
     background.run_in_background(limits.count(ctx.key, "bypass"))
 
 
@@ -190,16 +201,43 @@ async def _account(ctx: Ctx, candidate: ModelInfo, usage: dict) -> None:
     }
     ctx.usage["total_tokens"] = ctx.usage["prompt_tokens"] + ctx.usage["completion_tokens"]
     cost = candidate.cost_inr(usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0))
+    cost += ctx.extra_cost_inr   # the team also pays for the topic-judge calls made for it
+    ctx.extra_cost_inr = 0.0
     ctx.cost_inr += cost
     hold, ctx.hold = ctx.hold, None   # the real cost replaces the estimate
     await limits.record(ctx.key, usage.get("prompt_tokens", 0) + usage.get("completion_tokens", 0), cost, hold)
 
 
+def _small_model(ctx: Ctx, chaos: set[str]):
+    """Build an 'ask the cheapest real model' function. The gateway uses it for
+    a yes/no judgement made on a caller's behalf: "is this about a blocked
+    topic?". It goes through the same retry/fallback/breaker path as any call,
+    and its cost is billed to the team.
+    Returns None when only mock providers exist."""
+    candidates = routing._spread_providers([
+        m for m in routing._rank(list(MODELS.values()), "cheapest")
+        if m.provider in PROVIDERS and not m.provider.startswith("mock")])
+    if not candidates:
+        return None
+
+    async def ask(messages: list[dict]) -> str:
+        body = {"messages": messages, "max_tokens": 60}
+        response, judge, _ = await resilience.execute(
+            candidates, lambda c: PROVIDERS[c.provider].complete(c, body), chaos, timeout_s=6
+        )
+        usage = response.get("usage") or {}
+        ctx.extra_cost_inr += judge.cost_inr(usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0))
+        return response["choices"][0]["message"].get("content") or ""
+
+    return ask
+
+
 def _headers(ctx: Ctx) -> dict:
     """Response headers that make the gateway's decisions visible to callers and tests."""
-    return {
+    headers = {
         **ctx.limit_headers,
         "X-Tomato-Cost-Inr": f"{ctx.cost_inr:.6f}",
+        "X-Tomato-PII-Redacted": ",".join(f"{label}={n}" for label, n in sorted(ctx.pii.items())) or "none",
         "X-Tomato-Trace-Id": ctx.trace_id,
         "X-Request-Id": ctx.trace_id,
         "X-Tomato-Provider": ctx.provider or "none",
@@ -210,6 +248,9 @@ def _headers(ctx: Ctx) -> dict:
             f"{a.provider}:{'skipped' if a.error.startswith('circuit open') else a.status}" for a in ctx.attempts
         ),
     }
+    if ctx.repaired:
+        headers["X-Tomato-Schema-Repaired"] = "true"
+    return headers
 
 
 def _metadata(ctx: Ctx) -> dict:
@@ -218,12 +259,38 @@ def _metadata(ctx: Ctx) -> dict:
     return {
         "trace_id": ctx.trace_id, "provider": ctx.provider, "policy": ctx.policy,
         "route": ctx.route, "fallback": ctx.fallback, "cost_inr": round(ctx.cost_inr, 6),
+        "pii_redacted": ctx.pii, "schema_repaired": ctx.repaired,
     }
 
 
 def _sse(payload: dict) -> str:
     """One Server-Sent Event: the line 'data: <json>' followed by a blank line."""
     return f"data: {json.dumps(payload)}\n\n"
+
+
+def _as_stream(response: dict, include_usage: bool):
+    """Replay a complete response as an SSE stream (schema-checked output)."""
+    base = {"id": response["id"], "object": "chat.completion.chunk",
+            "created": response.get("created", int(time.time())), "model": response.get("model")}
+    message = response["choices"][0]["message"]
+    text = message.get("content") or ""
+
+    def chunk(delta: dict, finish_reason: str | None = None) -> str:
+        return _sse({**base, "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}]})
+
+    async def generate():
+        yield chunk({"role": "assistant", "content": ""})
+        # Sent in pieces like a live stream, so a client that renders deltas behaves the same.
+        for start in range(0, len(text), REPLAY_CHUNK_CHARS):
+            yield chunk({"content": text[start:start + REPLAY_CHUNK_CHARS]})
+        for index, call in enumerate(message.get("tool_calls") or []):
+            yield chunk({"tool_calls": [{"index": index, **call}]})
+        yield chunk({}, response["choices"][0].get("finish_reason", "stop"))
+        if include_usage:
+            yield _sse({**base, "choices": [], "usage": response.get("usage", ZERO_USAGE)})
+        yield "data: [DONE]\n\n"
+
+    return generate()
 
 
 # ------------------------------------------------------------ endpoint -----
@@ -279,15 +346,89 @@ async def _handle(request: Request, ctx: Ctx):
     # 3. Rate limit and budget: one Redis round trip. Raises 429.
     ctx.limit_headers, ctx.hold = await limits.check(key, _estimate_cost_inr(body, candidates[0]))
 
-    # 4. Call the model.
-    if ctx.stream:
+    # 4. PII redaction. From here on, the only copy of the request in memory is
+    #    the redacted one, so nothing downstream (provider, logs) can leak it.
+    body["messages"], ctx.pii = guardrails.redact_messages(body["messages"])
+    if body.get("user"):
+        # OpenAI's `user` field identifies the end user to the provider. Apps often put an
+        # email or phone number there, so the provider gets a stable one-way hash instead.
+        body["user"] = "u_" + hashlib.sha256(f"{key.team_id}:{body['user']}".encode()).hexdigest()[:24]
+
+    # 5. Blocked topics.
+    if key.blocked_topics:
+        topic = await guardrails.blocked_topic(
+            guardrails.recent_user_text(body["messages"]), key.blocked_topics, _small_model(ctx, chaos)
+        )
+        if topic:
+            raise GatewayError(400, f"This request was blocked by your team's content policy (blocked topic: {topic}).",
+                               "content_policy_violation", "blocked_topic")
+
+    # 6. Structured output: remember the schema, ask for it in the prompt.
+    schema = guardrails.requested_schema(body)
+    if schema is not None:
+        problem = guardrails.schema_problem(schema)
+        if problem:
+            raise GatewayError(400, f"response_format schema rejected: {problem}", "invalid_request_error", "invalid_schema")
+        body = guardrails.with_schema_instruction(body, schema)
+
+    # 7. Call the model. A stream with a schema is buffered: a document that is
+    #    still arriving cannot be validated.
+    if ctx.stream and schema is None:
         return await _stream(ctx, body, candidates, chaos, include_usage)
-    response, candidate = await _call(ctx, candidates, lambda c: PROVIDERS[c.provider].complete(c, body), chaos)
-    await _account(ctx, candidate, response.get("usage") or {})
+
+    blank: dict = {}
+
+    async def complete(candidate: ModelInfo) -> dict:
+        """One provider call. A blank answer (no text, no tool call, yet 'finished')
+        is treated as a failed attempt the first time, so another provider gets
+        a chance. If that one is blank too, blank is simply the answer."""
+        answer = await PROVIDERS[candidate.provider].complete(candidate, body)
+        reply = answer["choices"][0]
+        if not blank and not (reply["message"].get("content") or "").strip() \
+                and not reply["message"].get("tool_calls") and reply.get("finish_reason") == "stop":
+            blank.update(answer=answer, candidate=candidate)
+            await _account(ctx, candidate, answer.get("usage") or {})   # it still cost tokens
+            raise ProviderError(502, "provider returned an empty answer", candidate.provider, soft=True)
+        return answer
+
+    try:
+        response, candidate = await _call(ctx, candidates, complete, chaos)
+        await _account(ctx, candidate, response.get("usage") or {})
+    except GatewayError:
+        if not blank:
+            raise
+        response, candidate = blank["answer"], blank["candidate"]   # nobody did better: return the blank one
+        ctx.provider, ctx.model = candidate.provider, candidate.id
+    message = response["choices"][0]["message"]
+
+    # 8. Validate structured output; on failure give the model one chance to fix it.
+    #    A reply that is a tool call has no content to validate yet: the JSON comes
+    #    on a later turn, after the caller has run the tool.
+    if schema is not None and not message.get("tool_calls"):
+        valid, cleaned, errors = guardrails.validate_output(message.get("content") or "", schema)
+        if not valid:
+            repair = {**body, "messages": guardrails.repair_messages(body["messages"], message.get("content") or "", errors)}
+            retry_order = [candidate] + [c for c in candidates if c.id != candidate.id]
+            ctx.repaired = True
+            response, candidate = await _call(
+                ctx, retry_order, lambda c: PROVIDERS[c.provider].complete(c, repair), chaos
+            )
+            await _account(ctx, candidate, response.get("usage") or {})
+            message = response["choices"][0]["message"]
+            valid, cleaned, errors = guardrails.validate_output(message.get("content") or "", schema)
+            if not valid:
+                raise GatewayError(
+                    422, "The model's output did not match the requested JSON schema after one repair attempt: "
+                    + "; ".join(errors), "api_error", "schema_validation_failed",
+                )
+        message["content"] = cleaned
 
     response["id"] = ctx.trace_id
-    response["usage"] = ctx.usage
+    response["usage"] = ctx.usage  # includes the repair call, if there was one
     _emit(ctx)
+
+    if ctx.stream:
+        return StreamingResponse(_as_stream(response, include_usage), media_type="text/event-stream", headers=_headers(ctx))
     return JSONResponse({**response, "x_tomato": _metadata(ctx)}, headers=_headers(ctx))
 
 

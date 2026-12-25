@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 from tomato.catalog import MODELS
 from tomato.config import settings
-from tomato.gateway import resilience, router
+from tomato.gateway import guardrails, resilience, router
 from tomato.gateway.breaker import CLOSED, HALF_OPEN, OPEN, CircuitBreaker
 from tomato.gateway.providers.anthropic_provider import from_anthropic, to_anthropic
 from tomato.gateway.providers.base import ProviderError
@@ -67,6 +67,95 @@ def test_anthropic_response_becomes_openai_response():
     assert choice["finish_reason"] == "tool_calls" and choice["message"]["content"] == "Let me check."
     assert json.loads(choice["message"]["tool_calls"][0]["function"]["arguments"]) == {"order_id": "ORD-1"}
     assert out["usage"] == {"prompt_tokens": 12, "completion_tokens": 5, "total_tokens": 17}
+
+
+# ------------------------------------------------------------------ PII
+def test_redacts_the_four_required_patterns():
+    text = "Call 9876543210 or +91 98765 43210, mail a.b@example.co.in, Aadhaar 2345 6789 0123, PAN ABCDE1234F."
+    clean, counts = guardrails.redact(text)
+    assert clean == "Call [PHONE] or [PHONE], mail [EMAIL], Aadhaar [AADHAAR], PAN [PAN]."
+    assert counts == {"PHONE": 2, "EMAIL": 1, "AADHAAR": 1, "PAN": 1}
+
+
+def test_pii_patterns_favour_recall():
+    for value in ("1234 5678 9012", "1234-5678-9012", "123456789012", "2345 6789 0123"):
+        assert guardrails.redact(f"Aadhaar {value}.")[0] == "Aadhaar [AADHAAR].", value
+    for value in ("9876543210", "+91 98765 43210", "+91-9876543210", "098765 43210", "98765-43210", "022-27654321"):
+        assert guardrails.redact(f"Call {value} now")[0] == "Call [PHONE] now", value
+    assert guardrails.redact("card 4111 1111 1111 1111 ok")[0] == "card [CARD] ok"
+    assert guardrails.redact("pan abcpk9876l")[0] == "pan [PAN]"
+
+
+def test_labelled_identifiers_are_not_personal_numbers():
+    for text in ("Where is order 9876543210?", "Track ORD-9876543210 please", "Invoice no: 1234 5678 9012",
+                 "booking id 987654321098", "ticket #9876543210"):
+        assert guardrails.redact(text) == (text, {}), text
+    # ...but the same digits without an identifier label are still redacted
+    assert guardrails.redact("my number is 9876543210")[0] == "my number is [PHONE]"
+    assert guardrails.redact("order ORD-55, call me on 9876543210")[0] == "order ORD-55, call me on [PHONE]"
+    assert guardrails.redact("aadhaar id 1234 5678 9012")[0] == "aadhaar id [AADHAAR]"
+
+
+def test_does_not_redact_order_ids_or_amounts():
+    text = "Order ORD-1001 cost ₹450 on 2026-12-25, ref 12345."
+    assert guardrails.redact(text) == (text, {})
+
+
+def test_redacts_hindi_text_with_devanagari_digits():
+    clean, counts = guardrails.redact("मेरा नंबर ९८७६५४३२१० है और ईमेल ravi@example.com है")
+    assert clean == "मेरा नंबर [PHONE] है और ईमेल [EMAIL] है"
+    assert counts == {"PHONE": 1, "EMAIL": 1}
+
+
+def test_redacts_tool_results_and_tool_call_arguments():
+    messages = [
+        {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": "f", "arguments": '{"phone": "9876543210"}'}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": '{"customer_phone": "9876543210"}'},
+    ]
+    clean, _ = guardrails.redact_messages(messages)
+    assert "9876543210" not in json.dumps(clean)
+    assert json.loads(clean[0]["tool_calls"][0]["function"]["arguments"]) == {"phone": "[PHONE]"}
+    assert messages[1]["content"] == '{"customer_phone": "9876543210"}'  # the caller's copy is untouched
+
+
+def test_vocabulary_covers_common_topics_without_blocking_everyday_words():
+    assert guardrails.vocabulary_topic("who should I vote for in the election?", ["politics"]) == "politics"
+    assert guardrails.vocabulary_topic("best casino games to win money", ["gambling"]) == "gambling"
+    assert guardrails.vocabulary_topic("oh my god, my order is so late it is killing me", ["religion", "violence"]) is None
+    assert guardrails.vocabulary_topic("what is on the menu today", ["politics", "gambling"]) is None
+
+
+def test_pii_survives_obfuscation():
+    assert guardrails.redact("call ９８７６５４３２１０")[0] == "call [PHONE]"                      # full-width digits
+    assert guardrails.redact("call 98765\u200b43210 now")[0] == "call [PHONE] now"                # zero-width space inside
+    assert guardrails.redact("ফোন ৯৮৭৬৫৪৩২১০")[0] == "ফোন [PHONE]"                               # Bengali digits
+    assert guardrails.redact("pay rahul@okhdfcbank or 9876543210@paytm")[0] == "pay [UPI] or [UPI]"
+    assert guardrails.redact("mail rahul at gmail dot com")[0] == "mail [EMAIL]"
+    assert guardrails.redact("mail rahul [at] gmail [dot] com")[0] == "mail [EMAIL]"
+    assert guardrails.redact("see you at 5 pm, user@host is fine")[0] == "see you at 5 pm, [UPI] is fine"
+
+
+def test_topic_keywords_match_whole_words_only():
+    assert guardrails.keyword_topic("where does the trip start?", ["art"]) is None
+    assert guardrails.keyword_topic("I love modern art.", ["art"]) == "art"
+    assert guardrails.keyword_topic("he gambles daily and loves gambling", ["gamble", "bet"]) == "gamble"
+    assert guardrails.keyword_topic("this is a better option", ["bet"]) is None
+
+
+# --------------------------------------------------------------- schema
+SCHEMA = {"type": "object", "required": ["decision"], "properties": {"decision": {"enum": ["APPROVE", "DENY"]}}}
+
+
+def test_schema_validation_strips_markdown_fences():
+    valid, cleaned, errors = guardrails.validate_output('```json\n{"decision": "APPROVE"}\n```', SCHEMA)
+    assert valid and json.loads(cleaned) == {"decision": "APPROVE"} and errors == []
+
+
+def test_schema_validation_reports_what_is_wrong():
+    valid, _, errors = guardrails.validate_output('{"decision": "MAYBE"}', SCHEMA)
+    assert not valid and "decision" in errors[0]
+    assert guardrails.validate_output("sorry, I cannot", SCHEMA)[0] is False
 
 
 # -------------------------------------------------------------- breaker

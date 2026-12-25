@@ -63,6 +63,9 @@ class Settings:
     auth_cache_ttl_s = float(os.environ.get("AUTH_CACHE_TTL_S", "5"))
     max_body_bytes = int(os.environ.get("MAX_BODY_BYTES", str(2 * 1024 * 1024)))
 
+    # --- guardrails ---
+    topic_judge = os.environ.get("TOPIC_JUDGE", "llm")  # "llm" or "keyword"
+
     # --- the brief's test hooks ---
     enable_eval_hooks = _flag("ENABLE_EVAL_HOOKS")
     # Teams created through the unauthenticated eval hook get this budget when they ask for none,

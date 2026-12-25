@@ -2,7 +2,7 @@
 
 An internal LLM gateway for a company where many product teams call several LLM providers directly. One OpenAI-compatible API in front of the providers, with routing, fallbacks, caching, guardrails, budgets, a prompt registry, evals and tracing, plus a reference refund-resolution agent that runs on it.
 
-> **Status: work in progress.** M1 (the gateway API), M2 (routing and resilience) and M3 (budgets and rate limits) are built and tested on mock providers; the other requirements are not started. See [Feature status](#feature-status) for exactly what has been run and how. The design is in [ARCHITECTURE.md](ARCHITECTURE.md).
+> **Status: work in progress.** M1 (the gateway API), M2 (routing and resilience), M3 (budgets and rate limits) and M5 (guardrails) are built and tested on mock providers; the other requirements are not started. See [Feature status](#feature-status) for exactly what has been run and how. The design is in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## The problem
 
@@ -112,6 +112,14 @@ Usage is taken from the provider's own token counts, for streams too. `GET /v1/u
 
 If Redis is down the limits fail open: requests are served unmetered rather than every team going offline.
 
+## Guardrails
+
+**PII redaction.** Phone numbers, emails, Aadhaar and PAN numbers are replaced with `[PHONE]`, `[EMAIL]`, `[AADHAAR]` and `[PAN]` in every message, tool result and tool-call argument, before anything else sees the request. From that point the only copy in memory is the redacted one, so the provider cannot receive the original. Digits written in Devanagari and common obfuscations (spaces, dashes, invisible characters) are caught; labelled identifiers such as order ids are left alone. `X-Tomato-PII-Redacted` reports the counts, for example `EMAIL=1,PHONE=1`. OpenAI's `user` field is replaced by a one-way hash.
+
+**Blocked topics.** A team's list is checked in tiers: the topic named outright is blocked at once; otherwise a small model judges the meaning; if there is no judge or it fails, a list of unambiguous words decides and anything it does not catch is allowed. A blocked request is a 400 `blocked_topic`.
+
+**JSON-schema output.** With `response_format: {"type": "json_schema", ...}` the schema is added to the prompt, the answer is validated, and on failure the model gets one repair attempt with the validation errors. Still invalid is a 422 `schema_validation_failed`, never bad data. A streamed request with a schema is buffered, validated, then replayed as a stream. An unusable schema is rejected with a 400 before any model call.
+
 ## Fixed contracts
 
 The brief's automated tests call these, so they must be kept exactly.
@@ -120,7 +128,7 @@ The brief's automated tests call these, so they must be kept exactly.
 | --- | --- |
 | `POST /v1/chat/completions`, OpenAI-compatible, with `stream: true` and `tools` supported | Built |
 | The team's key arrives in `Authorization: Bearer` | Built |
-| `POST /api/eval/team` with optional `{"rpm", "budget_inr", "blocked_topics"}` creates a team with one key and returns `{"api_key"}` | Built. `rpm` and `budget_inr` are enforced; `blocked_topics` is stored and enforced with M5 |
+| `POST /api/eval/team` with optional `{"rpm", "budget_inr", "blocked_topics"}` creates a team with one key and returns `{"api_key"}` | Built. All three options are enforced |
 | `GET /api/eval/providers` returns `{"providers": ["<name>", ...]}`, the names the chaos header accepts | Built |
 | The eval hooks are enabled by an environment flag on the deployment (`ENABLE_EVAL_HOOKS`) | Built |
 | An unknown model name (for example `"model": "auto"`) routes by the team's policy | Built |
@@ -134,7 +142,7 @@ The brief's automated tests call these, so they must be kept exactly.
 | M2 | Routing and resilience: per-route policy, fallback on 429/5xx/timeout, retries, backoff, circuit breaker | Built. Passes its tests on the mock providers: policies, the chaos header both ways, fallback on 429/500/503 and timeouts, breaker opening, skipping and probing. Not yet run against real providers from this repository |
 | M3 | Budgets and rate limits: per-team token and ₹ budgets, per-key RPM, clear 429s, accurate usage accounting | Built. Passes its tests on the mock providers: per-key rate limit with `Retry-After`, ₹ and token budgets, holds under a concurrent burst, streamed usage billed, spend equal to the provider's token counts. Not yet run against real providers from this repository |
 | M4 | Semantic cache: embedding-based, configurable threshold and TTL, isolated per team, hit-rate metric | Not started |
-| M5 | Guardrails: PII redaction (phone, email, Aadhaar, PAN), blocked topics, JSON-schema validation with one repair retry | Not started |
+| M5 | Guardrails: PII redaction (phone, email, Aadhaar, PAN), blocked topics, JSON-schema validation with one repair retry | Built. Passes its tests on the mock providers: the four PII patterns in messages, tool results and tool-call arguments; blocked topics by keyword and word list; schema validation, one repair, 422 when unrepairable. The model-based topic judge needs a real provider and has not been run from this repository |
 | M6 | Prompt registry and evals: versioned prompts, eval datasets, v1 vs v2 across 2 models, promote without deploy | Not started |
 | M7 | Observability: a trace per request (route, provider, tokens, ₹, latency, cache hit, fallback); dashboard with p50/p95 latency, error rate and spend by team | Not started |
 | M8 | Reference agent: refund agent with tools on a mock orders database, traces visible | Not started |
@@ -159,6 +167,7 @@ tomato/
     app.py         the gateway service: lifespan, health, error handlers
     chat.py        POST /v1/chat/completions, the hot path
     limits.py      rate limit and budget check in one Redis script; usage accounting
+    guardrails.py  PII redaction, blocked topics, JSON-schema validation and repair
     router.py      policy -> ordered list of candidate models
     resilience.py  the retry, backoff and fallback loop
     breaker.py     per-provider circuit breaker

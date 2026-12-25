@@ -2,7 +2,7 @@
 
 Tomato AI Platform is five small services around two stores. One of them, the gateway, is on the path of every LLM request. The others exist so the gateway never has to wait for them.
 
-> **This is the design the code is being built to.** So far the gateway authenticates, enforces rate limits and budgets, routes by policy, calls providers with retry, fallback and a circuit breaker, and records usage: steps 1, 2, 6, 8 and 10 of the hot path below. The README's feature status has the detail. Sections are corrected as each part lands, and measured numbers are added only once the code that produces them is in the repository.
+> **This is the design the code is being built to.** So far the gateway authenticates, enforces rate limits and budgets, redacts PII, applies blocked topics, routes by policy, calls providers with retry, fallback and a circuit breaker, validates structured output and records usage: every step of the hot path below except 3 (prompt registry), 7 (cache) and 11 (traces). The README's feature status has the detail. Sections are corrected as each part lands, and measured numbers are added only once the code that produces them is in the repository.
 
 ## Diagram
 
@@ -125,6 +125,11 @@ Each row is a decision that could reasonably have gone the other way.
 | Trace store | Postgres | Query speed at very large volume | One database to run; fine at this scale; swap later behind the same queue |
 | Eval job queue | A Postgres table, polled | Sub-second pickup | No extra moving part; `SKIP LOCKED` makes it safe |
 | Structured output | Prompt instruction + validate + one repair | Providers' native constrained decoding | Works identically on every provider |
+| Schema + stream | Buffer, validate, then replay as a stream | Token-by-token streaming for schema requests | Cannot validate a document that is still arriving |
+| PII redaction | One-way: the provider sees `[PHONE]` and so does the caller | A reply that could address the customer by their own details (the reversible design: restore values on the way back) | Nothing downstream ever holds the original, which is simple to reason about and to prove in a test |
+| PII patterns | Favour recall: normalise digits and strip invisible characters before matching, with an exception for labelled identifiers | Some false positives on long numbers | A missed phone number is a leak; an over-redacted number is an inconvenience |
+| Blocked-topic tiers | Topic named → block; else model judge; word list only when the judge is unreachable | Instant decisions for implied topics | A word list blocks innocent sentences; the judge reads meaning. The list keeps common policies enforced through a judge outage |
+| Blank answers | A reply with no text and no tool call is retried once on another provider, without marking the first as unhealthy | One extra call in a rare case | An empty 200 is useless to the caller but is not an outage |
 | Health endpoints | `/healthz` for liveness, `/readyz` for both stores | One endpoint | A restart does not fix a database outage, so the orchestrator must tell "process dead" from "dependency down" |
 
 ## Failure behaviour

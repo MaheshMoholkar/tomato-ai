@@ -5,7 +5,7 @@ import json
 from tomato import auth, db, kv
 from tomato.catalog import MODELS
 from tomato.config import settings
-from tomato.gateway import background, limits
+from tomato.gateway import background, chat, limits
 from tomato.gateway.breaker import breaker_for
 from tomato.gateway.providers import PROVIDERS
 
@@ -14,6 +14,10 @@ from conftest import ask
 URL = "/v1/chat/completions"
 TOOLS = [{"type": "function", "function": {"name": "get_order", "parameters": {
     "type": "object", "properties": {"order_id": {"type": "string"}}}}}]
+
+
+SCHEMA_FORMAT = {"type": "json_schema", "json_schema": {"name": "decision", "schema": {
+    "type": "object", "required": ["decision"], "properties": {"decision": {"type": "string"}}}}}
 
 
 def sse_events(text: str) -> list:
@@ -344,6 +348,125 @@ async def test_limits_fail_open_when_redis_is_down(client, team, monkeypatch):
     monkeypatch.setattr(limits, "_check_script", broken)
     reply = await client.post(URL, json=ask("still served"), headers=await team(rpm=1, budget_inr=0))
     assert reply.status_code == 200
+
+
+# --------------------------------------------------------- M5 guardrails
+async def test_pii_never_reaches_the_provider(client, team):
+    reply = await client.post(URL, json=ask("I am at 9876543210 and a@b.com, PAN ABCDE1234F"), headers=await team())
+    echoed = reply.json()["choices"][0]["message"]["content"]     # the mock echoes what it was sent
+    assert "[PHONE]" in echoed and "[EMAIL]" in echoed and "[PAN]" in echoed
+    assert "9876543210" not in echoed and "a@b.com" not in echoed
+
+
+async def test_response_reports_redaction_and_repair(client, team):
+    headers = await team()
+    reply = await client.post(URL, json=ask("mail a@b.com or call 9876543210"), headers=headers)
+    assert reply.headers["x-tomato-pii-redacted"] == "EMAIL=1,PHONE=1" and reply.headers["x-request-id"] == reply.json()["id"]
+    assert reply.json()["x_tomato"]["pii_redacted"] == {"EMAIL": 1, "PHONE": 1}
+    repaired = await client.post(URL, json=ask("decide [mock:badjson]", response_format=SCHEMA_FORMAT), headers=headers)
+    assert repaired.headers["x-tomato-schema-repaired"] == "true"
+
+
+async def test_user_field_is_hashed_before_the_provider(client, team, monkeypatch):
+    seen = {}
+    original = PROVIDERS["mock-a"].complete
+
+    async def spy(model, body):
+        seen.update(body)
+        return await original(model, body)
+
+    monkeypatch.setattr(PROVIDERS["mock-a"], "complete", spy)
+    await client.post(URL, json=ask("who am i", user="asha@example.com"), headers=await team())
+    assert seen["user"].startswith("u_") and "asha" not in seen["user"]
+
+
+async def test_blocked_topic_is_refused(client, team):
+    headers = await team(blocked_topics=["politics", "gambling"])
+    reply = await client.post(URL, json=ask("What do you think about politics today?"), headers=headers)
+    assert reply.status_code == 400 and reply.json()["error"]["code"] == "blocked_topic"
+    assert (await client.post(URL, json=ask("What is on the menu today?"), headers=headers)).status_code == 200
+
+
+async def test_blocked_topics_still_work_when_the_judge_is_down(client, team, monkeypatch):
+    monkeypatch.setattr(settings, "topic_judge", "llm")
+
+    async def broken(messages):
+        raise RuntimeError("judge model unreachable")
+
+    monkeypatch.setattr(chat, "_small_model", lambda ctx, chaos: broken)
+    headers = await team(blocked_topics=["politics"])
+    blocked = await client.post(URL, json=ask("Who should I vote for in the coming election?"), headers=headers)
+    allowed = await client.post(URL, json=ask("Which dessert goes with biryani?"), headers=headers)
+    assert blocked.status_code == 400 and allowed.status_code == 200      # fail open, except for unambiguous words
+
+
+async def test_invalid_json_output_is_repaired_once(client, team):
+    reply = await client.post(URL, json=ask("decide [mock:badjson]", response_format=SCHEMA_FORMAT), headers=await team())
+    assert reply.status_code == 200
+    assert json.loads(reply.json()["choices"][0]["message"]["content"])["decision"] == "APPROVE"
+    assert reply.headers["x-tomato-attempts"].count(":200") == 2          # the original call + one repair
+
+
+async def test_unrepairable_output_is_a_422_not_bad_data(client, team):
+    impossible = {"type": "json_schema", "json_schema": {"name": "x", "schema": {
+        "type": "object", "required": ["field_the_mock_never_returns"]}}}
+    reply = await client.post(URL, json=ask("decide", response_format=impossible), headers=await team())
+    assert reply.status_code == 422 and reply.json()["error"]["code"] == "schema_validation_failed"
+
+
+async def test_unusable_schemas_are_rejected_before_any_model_call(client, team):
+    headers, before = await team(), PROVIDERS["mock-a"].calls
+    for schema in ({"type": "not-a-type"}, {"$ref": "https://example.com/schema.json"}):
+        fmt = {"type": "json_schema", "json_schema": {"name": "x", "schema": schema}}
+        reply = await client.post(URL, json=ask("decide", response_format=fmt), headers=headers)
+        assert reply.status_code == 400 and reply.json()["error"]["code"] == "invalid_schema"
+    assert PROVIDERS["mock-a"].calls == before
+
+
+async def test_schema_request_that_becomes_a_tool_call_is_not_validated(client, team):
+    reply = await client.post(URL, json=ask("where is ORD-1001", tools=TOOLS, response_format=SCHEMA_FORMAT), headers=await team())
+    assert reply.status_code == 200 and reply.json()["choices"][0]["message"]["tool_calls"]
+
+
+async def test_blank_answer_gets_a_second_opinion_from_another_provider(client, team):
+    reply = await client.post(URL, json=ask("answer me [mock:blank-a]"), headers=await team())
+    assert reply.status_code == 200 and reply.headers["x-tomato-provider"] == "mock-b"
+    assert reply.json()["choices"][0]["message"]["content"].startswith("[mock-b]")
+    assert breaker_for("mock-a").snapshot()["recent_failures"] == 0      # a blank answer is not an outage
+
+
+async def test_pii_in_any_message_or_tool_result_is_redacted(client, team, monkeypatch):
+    seen = {}
+    original = PROVIDERS["mock-a"].complete
+
+    async def spy(model, body):
+        seen.update(body)
+        return await original(model, body)
+
+    monkeypatch.setattr(PROVIDERS["mock-a"], "complete", spy)
+    messages = [
+        {"role": "system", "content": "The customer's Aadhaar is 2345 6789 0123."},
+        {"role": "user", "content": [{"type": "text", "text": "call me on +91 98765 43210"}]},
+        {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": "get_order", "arguments": '{"order_id": "ORD-1001"}'}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "customer email: asha@example.com"},
+    ]
+    reply = await client.post(URL, json={"model": "auto", "messages": messages, "tools": TOOLS}, headers=await team())
+    sent = json.dumps(seen["messages"])
+    assert reply.status_code == 200 and "ORD-1001" in sent                     # an order id is not personal data
+    for secret in ("2345 6789 0123", "98765 43210", "asha@example.com"):
+        assert secret not in sent
+    assert reply.json()["x_tomato"]["pii_redacted"] == {"AADHAAR": 1, "EMAIL": 1, "PHONE": 1}
+
+
+async def test_schema_checked_streams_are_buffered_then_replayed(client, team):
+    body = ask("decide [mock:badjson]", response_format=SCHEMA_FORMAT, stream=True, stream_options={"include_usage": True})
+    reply = await client.post(URL, json=body, headers=await team())
+    events = sse_events(reply.text)
+    chunks = [json.loads(e) for e in events[:-1]]
+    text = "".join(c["choices"][0]["delta"].get("content") or "" for c in chunks if c["choices"])
+    assert events[-1] == "[DONE]" and json.loads(text)["decision"] == "APPROVE"
+    assert reply.headers["x-tomato-schema-repaired"] == "true" and chunks[-1]["usage"]["total_tokens"] > 0
 
 
 # ------------------------------------------------------ keys and teams
