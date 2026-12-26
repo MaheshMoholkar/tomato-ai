@@ -2,7 +2,7 @@
 
 Tomato AI Platform is five small services around two stores. One of them, the gateway, is on the path of every LLM request. The others exist so the gateway never has to wait for them.
 
-> **This is the design the code is being built to.** So far the gateway authenticates, enforces rate limits and budgets, redacts PII, applies blocked topics, routes by policy, calls providers with retry, fallback and a circuit breaker, validates structured output and records usage: every step of the hot path below. The control plane has its admin API for prompts, datasets, evals and the dashboard, and the eval runner, the trace worker, the reference agent and the admin UI are built. Nothing is deployed yet. The README's feature status has the detail. Sections are corrected as each part lands, and measured numbers are added only once the code that produces them is in the repository.
+> Everything described here is built and covered by tests on mock providers. Figures are given only where they were measured from this repository; nothing has run against a real provider or on a deployment yet (see the README's feature status).
 
 ## Diagram
 
@@ -51,26 +51,27 @@ The gateway is the only public service. Paths it does not own (`/admin`, `/agent
 
 ## The hot path
 
-`POST /v1/chat/completions`, in order:
+`POST /v1/chat/completions`, in order ([chat.py](tomato/gateway/chat.py), `_handle`):
 
 | Step | Store touched | Fails how |
 | --- | --- | --- |
-| 1. Authenticate (short in-memory cache) | Postgres on a miss | 401 |
-| 2. Rate limit and budget, in one atomic script | Redis | 429. If Redis is down: allow (fail open) |
-| 3. Prompt registry lookup (short cache) | Postgres on a miss | 404 / 400 |
-| 4. PII redaction | none | cannot fail |
-| 5. Blocked topics | Redis verdict cache | 400 |
-| 6. Route: policy → ordered candidates | none | 503 if no provider is configured |
-| 7. Cache: exact match, then semantic | Redis, Postgres | any failure is a cache miss |
-| 8. Provider call: retry, fallback, circuit breaker | provider | 503 when every candidate failed |
-| 9. JSON-schema validation, one repair call | provider | 422 |
-| 10. Record usage | Redis | logged in the trace regardless |
+| 1. Authenticate (5 s in-memory cache), read and validate the body | Postgres on a miss | 401 / 400 / 413 |
+| 2. Route: policy → ordered candidates. Pure computation, done first so the budget hold can be priced at the planned model | none | 503 if no provider is configured |
+| 3. Rate limit + budget (spend plus in-flight holds), one Lua script | Redis | 429. If Redis is down: allow (fail open) |
+| 4. Prompt registry lookup (5 s cache) | Postgres on a miss | 404 / 400 |
+| 5. PII redaction | none | cannot fail |
+| 6. Blocked topics: keyword, then small-model judge | Redis verdict cache, provider | 400. If the judge fails: allow |
+| 7. JSON schema: screen it, add the instruction | none | 400 |
+| 8. Cache: exact (Redis), then semantic (embedding + pgvector), then a small-model confirmation of every match that is not identical text | Redis, provider, Postgres | any failure is a cache miss |
+| 9. Provider call: retry, fallback, circuit breaker. Usage is recorded as each call returns | provider, Redis | 503 when every candidate failed |
+| 10. JSON-schema validation, one repair call | provider | 422 |
+| Write the cache entry. Waited for, at most 0.5 s, so an immediate repeat hits; past that it finishes in the background | Redis, Postgres | a failed write is a later miss |
 | **Response ends. The hot path ends here.** | | |
-| 11. Publish trace, write cache entry | Redis, Postgres | dropped silently |
+| Publish trace, shadow call | Redis, provider | dropped silently |
 
-The rule used to draw the line: **money is synchronous, telemetry is asynchronous.** Anything that decides whether a team may spend, or how much it spent, happens before the response ends. Anything that only describes the request happens after.
+Rule used to draw the line: **money is synchronous, telemetry is asynchronous.**
 
-For streams, the HTTP response is not started until a provider has produced its first chunk. Until that moment a fallback is invisible to the caller. After it, a failure can only be reported as an error event inside the stream.
+For streams, the HTTP response is not started until a provider has produced its first chunk. Until that moment fallback is invisible to the caller. After it, a failure is reported as an error event inside the stream.
 
 ## Data model
 
@@ -88,7 +89,7 @@ The definitions live in [schema.sql](tomato/schema.sql). Every table below exist
 | `semantic_cache` | Cached answers with embeddings | Partitioned logically by `(team_id, scope, guard)` |
 | `orders`, `refunds` | Mock data for the refund agent | `refunds.order_id` is UNIQUE, which makes refunds idempotent |
 
-Planned Redis keys, all under one prefix (see `kv.k`):
+Redis keys, all under one prefix (see `kv.k`):
 
 | Key | Type | Purpose |
 | --- | --- | --- |
@@ -153,8 +154,6 @@ Each row is a decision that could reasonably have gone the other way.
 
 ## Failure behaviour
 
-The behaviour the design aims for:
-
 | What fails | What callers see |
 | --- | --- |
 | One provider (errors, timeouts, 429s) | Nothing. Retried, then served by another provider. Breaker opens after 5 faults in 30 s |
@@ -174,6 +173,6 @@ One process on a laptop held 50 concurrent streams at about 90 streams per secon
 | What | Why it is first | The fix |
 | --- | --- | --- |
 | The single Python process | One event loop does all JSON parsing, redaction and SSE framing; CPU saturates before any store does | Several workers per machine, then replicas |
-| The semantic cache lookup | Each miss costs an embedding call and an exact vector scan; it is most of the measured overhead | Skip it for routes that rarely repeat; an approximate index once partitions grow |
+| The semantic cache lookup | Each miss costs an embedding and an exact vector scan; it was most of the measured overhead even with the local stand-in embedder, and a real embedding API adds a network call | Skip it for routes that rarely repeat; an approximate index once partitions grow |
 | The Postgres pool | 20 connections per gateway process, shared by cache search and config misses | A pooler in front of Postgres; a read replica for the cache |
 | The trace stream | Capped at 100,000 entries; a slow worker drops the oldest traces | More trace workers on the same consumer group; a columnar trace store behind the same queue |

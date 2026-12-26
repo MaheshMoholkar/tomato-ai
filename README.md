@@ -2,11 +2,11 @@
 
 An internal LLM gateway for a company where many product teams call several LLM providers directly. One OpenAI-compatible API in front of the providers, with routing, fallbacks, caching, guardrails, budgets, a prompt registry, evals and tracing, plus a reference refund-resolution agent that runs on it.
 
-> **Status: work in progress.** M1 to M8 (gateway API, routing and resilience, budgets and rate limits, semantic cache, guardrails, prompt registry and evals) M7 (observability) and M8 (the reference agent) are built and tested on mock providers, along with the admin UI, shadow traffic, A/B routing and an MCP server. There is no deployment yet. See [Feature status](#feature-status) for exactly what has been run and how. The design is in [ARCHITECTURE.md](ARCHITECTURE.md).
+> **Status.** Every mandatory requirement (M1 to M8), the three good-to-haves and the three bonus items are built and pass their tests on **mock providers**. Nothing has been run against a real provider from this repository, and there is no deployment yet. [Feature status](#feature-status) says, per item, exactly what was run. The design is in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## The problem
 
-| Tomato's pain | What the platform will do about it |
+| Tomato's pain | What the platform does about it |
 | --- | --- |
 | The bill is unpredictable | Per-team ₹ and token budgets, per-key rate limits, cost on every trace, spend by team |
 | One provider outage took customer support down for 3 hours | Apps name a policy, not a provider. Fallback on 429, 5xx and timeouts, behind a circuit breaker |
@@ -17,7 +17,7 @@ An internal LLM gateway for a company where many product teams call several LLM 
 
 | Service | Role | Status |
 | --- | --- | --- |
-| Gateway (data plane) | OpenAI-compatible API, streaming and tool calls, on the hot path | Built (M1 to M5) |
+| Gateway (data plane) | OpenAI-compatible API, streaming and tool calls, on the hot path | Built |
 | Control plane + admin UI | Teams, API keys, budgets, routing policies, prompt registry | Built |
 | Trace worker | Gateway → queue → trace store, never blocks a request | Built |
 | Eval runner | Background jobs comparing prompt versions and models | Built |
@@ -282,7 +282,7 @@ Results on 26 Dec 2026: one gateway process on an Apple-silicon laptop, Postgres
 | Default (cache lookup on) | 1,421, all OK | 91 /s | 5.6 | **22.6** | 40.7 | 62.2 |
 | `--no-cache` | 1,447, all OK | 93 /s | 3.7 | **5.7** | 7.0 | 8.8 |
 
-The gateway's own measurement (`X-Tomato-Overhead-Ms`) was lower: p95 8.8 ms with the cache lookup and 1.5 ms without. Both runs are under the 50 ms target. The difference between the rows is the cache lookup: every request here is a distinct question, so each one pays for an embedding and a vector search and then misses.
+The gateway's own measurement (`X-Tomato-Overhead-Ms`) was lower: p95 8.8 ms with the cache lookup and 1.5 ms without. Both runs are under the 50 ms target. The difference between the rows is the cache lookup: every request here is a distinct question, so each one computes an embedding, runs a vector search and then misses. With no provider keys the embedding is the local stand-in (a hash computed in the gateway process), not a call to an embedding API; with a real provider that call's time counts as provider time, not overhead.
 
 What this does not show: behaviour on a deployment, with a real provider, or with more than one gateway process.
 
@@ -290,7 +290,7 @@ What this does not show: behaviour on a deployment, with a real provider, or wit
 
 | Script | What it does | Run from this repository? |
 | --- | --- | --- |
-| `scripts/grader.py` | About 85 black-box checks through the OpenAI SDK, using only the published contract and judging only by status codes, bodies and latency. Written for real providers | Only against the mock providers, where 72 pass: all of resilience (10) and limits (9). The 13 failures are checks that need a real model, such as following a JSON schema or honouring `max_tokens`. Not run against real providers |
+| `scripts/grader.py` | About 85 black-box checks through the OpenAI SDK, using only the published contract and judging only by status codes, bodies and latency. Written for real providers | Only against the mock providers (with `CACHE_VERIFY_BELOW=0` and the keyword topic judge), where 72 checks passed and 13 failed. Resilience (10 of 10) and limits (9 of 9) passed in full; the failures were in the contract (1), gateway (4), cache (4) and guardrails (4) groups. The mock echoes its input and cannot follow instructions, so a failure there does not say whether the gateway is at fault; the failures have not been examined one by one. Not run against real providers |
 | `scripts/check_providers.py` | Three tiny calls per catalog model to confirm ids and parameters | No, it needs provider keys |
 | `scripts/cache_calibration.py` | Similarity of paraphrases versus look-alikes on real embeddings, for choosing the threshold | No, it needs provider keys |
 
@@ -317,8 +317,8 @@ The brief's automated tests call these, so they must be kept exactly.
 | M3 | Budgets and rate limits: per-team token and ₹ budgets, per-key RPM, clear 429s, accurate usage accounting | Built. Passes its tests on the mock providers: per-key rate limit with `Retry-After`, ₹ and token budgets, holds under a concurrent burst, streamed usage billed, spend equal to the provider's token counts. Not yet run against real providers from this repository |
 | M4 | Semantic cache: embedding-based, configurable threshold and TTL, isolated per team, hit-rate metric | Built. Passes its tests with a stand-in embedder (it measures word overlap, not meaning): exact and similar hits, per-team isolation, per-team threshold and TTL, hit rate, no hit across different numbers or system prompts. Real embeddings and the model confirmation step have not been run from this repository |
 | M5 | Guardrails: PII redaction (phone, email, Aadhaar, PAN), blocked topics, JSON-schema validation with one repair retry | Built. Passes its tests on the mock providers: the four PII patterns in messages, tool results and tool-call arguments; blocked topics by keyword and word list; schema validation, one repair, 422 when unrepairable. The model-based topic judge needs a real provider and has not been run from this repository |
-| M6 | Prompt registry and evals: versioned prompts, eval datasets, v1 vs v2 across 2 models, promote without deploy | Built. Passes its tests on the mock providers: immutable versions, variables, promotion picked up without a restart, an eval run of 2 versions × 2 models end to end with accuracy, latency and cost per cell. Accuracy on mocks is meaningless; a run on real models has not been done from this repository. There is no UI yet, only the admin API |
-| M7 | Observability: a trace per request (route, provider, tokens, ₹, latency, cache hit, fallback); dashboard with p50/p95 latency, error rate and spend by team | Built. Passes its tests on the mock providers: every request, stream, cache hit and rejection becomes a trace through the queue; a crashed worker's traces are recovered; redelivery stores once; a dead queue never fails a request. The dashboard is an API (`/admin/api/overview`) with no UI yet |
+| M6 | Prompt registry and evals: versioned prompts, eval datasets, v1 vs v2 across 2 models, promote without deploy | Built. Passes its tests on the mock providers: immutable versions, variables, promotion picked up without a restart, an eval run of 2 versions × 2 models end to end with accuracy, latency and cost per cell. Accuracy on mocks is meaningless; a run on real models has not been done from this repository |
+| M7 | Observability: a trace per request (route, provider, tokens, ₹, latency, cache hit, fallback); dashboard with p50/p95 latency, error rate and spend by team | Built. Passes its tests on the mock providers: every request, stream, cache hit and rejection becomes a trace through the queue; a crashed worker's traces are recovered; redelivery stores once; a dead queue never fails a request. The dashboard page in the admin UI was opened against a local run and showed the figures the API returns |
 | M8 | Reference agent: refund agent with tools on a mock orders database, traces visible | Built. Passes its tests on the mock providers: the refund policy for all eight seeded orders, idempotent refunds, and the agent loop through the gateway with its traces grouped by session. The mock model takes a single tool step; a multi-step conversation on a real model has not been run from this repository |
 | G1 | Admin UI for teams, keys, budgets and policies | Built. The admin API behind it is tested (teams, keys, revocation, routes, budgets applied without a restart); the page itself was opened in a browser against a local run (dashboard, teams and traces pages loaded with data and no console errors); it has no automated browser tests |
 | G2 | Load test: 50 concurrent streams, gateway overhead p95 under 50 ms | Built and run on a laptop against the mock provider: p95 overhead 22.6 ms measured from the client. See [Load test](#load-test) |
