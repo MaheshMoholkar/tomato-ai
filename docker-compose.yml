@@ -1,5 +1,6 @@
-# Local infrastructure. The services themselves run with uv for now.
-#   docker compose up -d --wait
+# Local infrastructure plus the five platform services.
+#   docker compose up -d postgres valkey      -> just the infra (run the services with uv)
+#   docker compose --profile app up --build   -> everything in containers
 services:
   postgres:
     image: pgvector/pgvector:pg17
@@ -21,6 +22,44 @@ services:
       test: ["CMD", "valkey-cli", "ping"]
       interval: 3s
       retries: 20
+
+  gateway: &app
+    profiles: ["app"]
+    build: .
+    env_file:
+      - path: .env
+        required: false   # a fresh clone has no .env yet; the stack still starts (with no providers)
+    environment: &appenv
+      DATABASE_URL: postgresql://tomato:tomato@postgres:5432/tomato
+      REDIS_URL: redis://valkey:6379/0
+      GATEWAY_URL: http://gateway:8080
+      CONTROL_URL: http://control:8081
+      AGENT_URL: http://agent:8082
+    depends_on:
+      postgres: { condition: service_healthy }
+      valkey: { condition: service_healthy }
+    command: uvicorn tomato.gateway.app:app --host 0.0.0.0 --port 8080
+    ports: ["8080:8080"]
+
+  control:
+    <<: *app
+    command: uvicorn tomato.control.app:app --host 0.0.0.0 --port 8081
+    ports: []
+
+  agent:
+    <<: *app
+    command: uvicorn tomato.agent.app:app --host 0.0.0.0 --port 8082
+    ports: []
+
+  trace-worker:
+    <<: *app
+    command: python -m tomato.workers.trace_worker
+    ports: []
+
+  eval-runner:
+    <<: *app
+    command: python -m tomato.workers.eval_runner
+    ports: []
 
 volumes:
   pgdata:

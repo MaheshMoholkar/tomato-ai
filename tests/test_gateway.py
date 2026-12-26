@@ -117,6 +117,16 @@ async def test_common_openai_settings_are_all_accepted(client, team):
     assert (await client.post(URL, json=body, headers=await team())).status_code == 200
 
 
+async def test_malformed_input_is_the_callers_400_never_a_provider_fault(client, team):
+    headers = {**await team(), "Content-Type": "application/json"}
+    nan = await client.post(URL, content=b'{"model":"auto","temperature":NaN,"messages":[{"role":"user","content":"x"}]}', headers=headers)
+    surrogate = await client.post(URL, content=b'{"model":"auto","messages":[{"role":"user","content":"bad \\ud800 char"}]}', headers=headers)
+    assert nan.status_code == 400 and surrogate.status_code == 400
+    assert breaker_for("mock-a").snapshot() == {"state": "closed", "recent_failures": 0}
+    big = await client.post(URL, content=b'{"messages":[{"role":"user","content":"' + b"a" * 2_200_000 + b'"}]}', headers=headers)
+    assert big.status_code == 413 and big.json()["error"]["code"] == "request_too_large"
+
+
 async def test_models_endpoint_lists_auto_and_needs_a_key(client, team):
     assert (await client.get("/v1/models")).status_code == 401
     ids = [m["id"] for m in (await client.get("/v1/models", headers=await team())).json()["data"]]

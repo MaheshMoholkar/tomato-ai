@@ -167,4 +167,13 @@ The behaviour the design aims for:
 
 ## Scaling
 
-The gateway is stateless apart from the breaker state, so it scales by adding processes or replicas. What breaks first at 10× traffic will be written here once there is a load test to measure it with.
+The gateway is stateless apart from the breaker state and the latency averages, so it scales by adding processes or replicas behind a load balancer. Rate limits, budgets and the cache already live in Redis and Postgres, so replicas agree on them.
+
+One process on a laptop held 50 concurrent streams at about 90 streams per second with a p95 overhead of 22.6 ms (see the README's load test). The following is reasoning about what gives way first at ten times that, not a measurement:
+
+| What | Why it is first | The fix |
+| --- | --- | --- |
+| The single Python process | One event loop does all JSON parsing, redaction and SSE framing; CPU saturates before any store does | Several workers per machine, then replicas |
+| The semantic cache lookup | Each miss costs an embedding call and an exact vector scan; it is most of the measured overhead | Skip it for routes that rarely repeat; an approximate index once partitions grow |
+| The Postgres pool | 20 connections per gateway process, shared by cache search and config misses | A pooler in front of Postgres; a read replica for the cache |
+| The trace stream | Capped at 100,000 entries; a slow worker drops the oldest traces | More trace workers on the same consumer group; a columnar trace store behind the same queue |

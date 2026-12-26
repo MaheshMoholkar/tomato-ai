@@ -34,15 +34,12 @@ Needs Docker and uv.
 ```bash
 cp .env.example .env        # then add ANTHROPIC_API_KEY and OPENROUTER_API_KEY (or OPENAI_API_KEY)
 uv sync
-docker compose up -d --wait
-uv run uvicorn tomato.gateway.app:app --port 8080
-
-# in two more terminals, for the prompt registry and evals
-uv run uvicorn tomato.control.app:app --port 8081
-uv run python -m tomato.workers.eval_runner
-uv run python -m tomato.workers.trace_worker
-uv run uvicorn tomato.agent.app:app --port 8082
+scripts/dev.sh              # Postgres + Valkey in Docker, the five services as local processes
 ```
+
+Open http://localhost:8080 and sign in with the admin token.
+
+To run everything in containers instead: `docker compose --profile app up --build`.
 
 **Without provider keys:** set `ENABLE_MOCK_PROVIDER=1` in `.env`. Two fake providers (`mock-a`, `mock-b`) answer instantly and for free. They are what the test suite uses, and they do not count toward the brief's "2 real providers". Next to a real provider, the mocks are only reachable by naming a mock model.
 
@@ -268,6 +265,35 @@ curl -s -X POST localhost:8081/admin/api/prompts/refund-classifier/promote -H "$
   -H 'Content-Type: application/json' -d '{"version": 2}'        # make the winner live
 ```
 
+## Load test
+
+`scripts/loadtest.py` opens 50 concurrent streams against a gateway whose provider time is known exactly (the mock provider with a fixed 300 ms delay before its first token), and reports the gateway's overhead: time to first byte seen by the client minus that fixed delay. Measured from outside, it includes HTTP parsing and loopback time, so it is an upper bound.
+
+```bash
+ENABLE_MOCK_PROVIDER=1 ENABLE_EVAL_HOOKS=1 MOCK_LATENCY_MS=300 MOCK_TOKEN_DELAY_MS=20 \
+    uv run uvicorn tomato.gateway.app:app --port 8090
+uv run python scripts/loadtest.py --url http://localhost:8090 --provider-delay-ms 300
+```
+
+Results on 26 Dec 2026: one gateway process on an Apple-silicon laptop, Postgres and Valkey in Docker on the same machine, 50 workers each keeping one stream open back to back for 15 seconds. Times in milliseconds.
+
+| Run | Streams | Throughput | Overhead p50 | Overhead p95 | Overhead p99 | Max |
+| --- | --- | --- | --- | --- | --- | --- |
+| Default (cache lookup on) | 1,421, all OK | 91 /s | 5.6 | **22.6** | 40.7 | 62.2 |
+| `--no-cache` | 1,447, all OK | 93 /s | 3.7 | **5.7** | 7.0 | 8.8 |
+
+The gateway's own measurement (`X-Tomato-Overhead-Ms`) was lower: p95 8.8 ms with the cache lookup and 1.5 ms without. Both runs are under the 50 ms target. The difference between the rows is the cache lookup: every request here is a distinct question, so each one pays for an embedding and a vector search and then misses.
+
+What this does not show: behaviour on a deployment, with a real provider, or with more than one gateway process.
+
+## Other checks
+
+| Script | What it does | Run from this repository? |
+| --- | --- | --- |
+| `scripts/grader.py` | About 85 black-box checks through the OpenAI SDK, using only the published contract and judging only by status codes, bodies and latency. Written for real providers | Only against the mock providers, where 72 pass: all of resilience (10) and limits (9). The 13 failures are checks that need a real model, such as following a JSON schema or honouring `max_tokens`. Not run against real providers |
+| `scripts/check_providers.py` | Three tiny calls per catalog model to confirm ids and parameters | No, it needs provider keys |
+| `scripts/cache_calibration.py` | Similarity of paraphrases versus look-alikes on real embeddings, for choosing the threshold | No, it needs provider keys |
+
 ## Fixed contracts
 
 The brief's automated tests call these, so they must be kept exactly.
@@ -294,13 +320,13 @@ The brief's automated tests call these, so they must be kept exactly.
 | M6 | Prompt registry and evals: versioned prompts, eval datasets, v1 vs v2 across 2 models, promote without deploy | Built. Passes its tests on the mock providers: immutable versions, variables, promotion picked up without a restart, an eval run of 2 versions × 2 models end to end with accuracy, latency and cost per cell. Accuracy on mocks is meaningless; a run on real models has not been done from this repository. There is no UI yet, only the admin API |
 | M7 | Observability: a trace per request (route, provider, tokens, ₹, latency, cache hit, fallback); dashboard with p50/p95 latency, error rate and spend by team | Built. Passes its tests on the mock providers: every request, stream, cache hit and rejection becomes a trace through the queue; a crashed worker's traces are recovered; redelivery stores once; a dead queue never fails a request. The dashboard is an API (`/admin/api/overview`) with no UI yet |
 | M8 | Reference agent: refund agent with tools on a mock orders database, traces visible | Built. Passes its tests on the mock providers: the refund policy for all eight seeded orders, idempotent refunds, and the agent loop through the gateway with its traces grouped by session. The mock model takes a single tool step; a multi-step conversation on a real model has not been run from this repository |
-| G1 | Admin UI for teams, keys, budgets and policies | Built. The admin API behind it is tested (teams, keys, revocation, routes, budgets applied without a restart); the page itself is served and has been opened by hand, not tested in a browser automatically |
-| G2 | Load test: 50 concurrent streams, gateway overhead p95 under 50 ms | Not started |
+| G1 | Admin UI for teams, keys, budgets and policies | Built. The admin API behind it is tested (teams, keys, revocation, routes, budgets applied without a restart); the page itself was opened in a browser against a local run (dashboard, teams and traces pages loaded with data and no console errors); it has no automated browser tests |
+| G2 | Load test: 50 concurrent streams, gateway overhead p95 under 50 ms | Built and run on a laptop against the mock provider: p95 overhead 22.6 ms measured from the client. See [Load test](#load-test) |
 | G3 | Shadow traffic to a candidate model with a comparison report | Built. Passes its tests on the mock providers: the copy runs after the response, is stored as its own trace linked to the real one, and the report compares latency, cost and text overlap. Not yet run against real providers from this repository |
 | Bonus | MCP server over the platform | Built. Four read-only tools over the traces, served at `/mcp` on the control plane behind the admin token, or over stdio. Tested by calling the tools and listing them over HTTP; not yet used from an MCP client against this repository |
 | Bonus | A/B routing with online metrics | Built. Passes its tests on the mock providers: a sticky split of `auto` traffic between two models, with error rate, latency, cost and user votes per arm. Not yet run against real providers from this repository |
 | Bonus | PII detection for Hindi text | Built with M5: Devanagari digits and emails inside Hindi text are redacted. Unit-tested |
-| | Deployment (live link) | Not started |
+| | Deployment (live link) | Not started. The Dockerfile builds and the five services have been run together locally |
 
 ## Layout
 
@@ -341,6 +367,12 @@ tomato/
     edge.py        forwards /admin, /agent and /mcp to the service that owns them
     errors.py      the OpenAI error envelope
     providers/     one adapter per upstream API, plus the mock used in tests
+scripts/
+  dev.sh           starts the infrastructure and all five services locally
+  loadtest.py      50 concurrent streams, overhead percentiles
+  check_providers.py   verifies the model catalog against the real providers
+  cache_calibration.py measures similarity of paraphrases and look-alikes on real embeddings
+  grader.py        black-box checks using only the published contract
 tests/             run against real Postgres and Valkey
 ```
 
