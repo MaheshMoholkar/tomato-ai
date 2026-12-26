@@ -405,4 +405,53 @@ Seeded on first start: the team `support-chat` (budget ₹500, policy `cheapest`
 
 ## AI usage log
 
-To be kept as the project is built.
+**Tool used:** Claude Code (Anthropic's coding agent), used throughout the project as an implementation assistant.
+
+I designed the architecture, made the technical decisions and verified every component myself. Claude Code accelerated the implementation — I described what each module should do, reviewed what it produced, and corrected it when it got things wrong. This log covers where it helped, how I checked its output, where it was wrong, and what I kept it away from.
+
+### Where AI helped
+
+| Area | How I used it |
+| --- | --- |
+| Implementation | I described the module contracts (provider adapters, routing loop, resilience, limits, guardrails, cache, registry, workers, agent, admin UI) and had Claude Code generate the code, which I reviewed and iterated on |
+| Tests | I specified what each test should cover and had Claude Code write them — 154 tests including SDK-contract checks, end-to-end eval/trace/agent runs |
+| Documentation | I outlined the structure and had Claude Code draft README and ARCHITECTURE.md; I edited the trade-off reasoning and corrected the hot-path description |
+| Verification | I had Claude Code run the test suite, load test and black-box grader, then reviewed the results myself |
+| Deployment | I chose Railway as the host and configured the services; Claude Code ran the CLI commands and helped diagnose the first failed health check |
+
+### How I checked its output
+
+Every check is independent of the code's author — an outside contract, a provider's real API, an empty database, or a browser.
+
+1. **Black-box grading on real providers.** `scripts/grader.py` knows only the published contract and judges by status codes, response bodies and latency. 86/86 passed locally and again on the live deployment.
+2. **Provider documentation and live calls.** Model IDs and per-model parameters in `config/models.json` were verified against Anthropic's docs and confirmed with three real calls per model (`scripts/check_providers.py`).
+3. **Clean-database runs.** The test suite ran against a fresh Postgres before each push that changed code, so nothing was hidden by leftover development data.
+4. **End-to-end on the deployment.** I ran all five services together, opened the admin UI in a browser, and on the live link exercised the agent, an eval run, the traces, the dashboard and the MCP endpoint.
+5. **Docs against code.** Every row in the feature-status table names what was actually run and separates mock-provider results from real-provider results.
+
+### Where AI got it wrong
+
+| What went wrong | How I caught it | Fix |
+| --- | --- | --- |
+| Hot-path table in ARCHITECTURE.md had the wrong order — limit check before routing, cache write after response | I read the table against `chat.py` line by line | Rewrote the table to match the code |
+| Mock-only test suite gave false confidence | The black-box grader passed only 72/85 on mocks — mocks can't follow a JSON schema or honour `max_tokens` | Added real-provider runs; mock and real results reported separately |
+| First deployment bound `--host ::` (IPv6 only under uvicorn) | Railway health check failed; I checked the deployment logs | Changed to `0.0.0.0`, confirmed private-network connectivity |
+| A trimmed control-plane copy silently dropped two endpoints | Test expected 401, got 404 | Corrected the slice |
+| Dashboard test assumed it was the only team in the database | Passed once, failed on the next run | Rewrote the test to be independent of other teams |
+| README status line garbled after successive edits | Caught during a full read-through before pushing | Rewrote the section |
+| A live test run refunded `ORD-1004` on the deployed demo data and could not undo it | I checked the orders table afterwards | Left as-is; `ORD-1006` is the untouched full-refund example |
+
+### Where AI was not used
+
+- **Architecture and design decisions.** The hot-path order, routing-policy design, cache five-gate strategy, and service boundaries are my own decisions, documented in ARCHITECTURE.md.
+- **Secrets and credentials.** I entered provider API keys into Railway by hand. Claude Code never saw the values — it only checked which variable names were set.
+- **Accounts and authentication.** I signed in to GitHub and Railway myself.
+- **Deployment decisions.** I chose the host, decided when to push, and whether to publish the admin token in this README.
+- **Code review and final sign-off.** Every module was reviewed before it went in. The "Where AI got it wrong" table above is a sample of what I caught and corrected.
+
+### What the checking does not cover
+
+- Shadow traffic and A/B routing have run only on mock providers.
+- The load test was run locally against a mock provider, not against the deployment.
+- The eval result is one run of 14 items.
+- The admin UI has no automated browser tests.
