@@ -2,7 +2,7 @@
 
 Tomato AI Platform is five small services around two stores. One of them, the gateway, is on the path of every LLM request. The others exist so the gateway never has to wait for them.
 
-> Everything described here is built and covered by tests on mock providers; the gateway path (M1 to M5) has also been checked against two real providers. Figures are given only where they were measured from this repository. Nothing has run on a deployment yet (see the README's feature status).
+> Everything described here is built and covered by tests on mock providers; the gateway path (M1 to M5) has also been checked against two real providers. Figures are given only where they were measured from this repository. It is deployed on Railway as five services from one image with managed Postgres and Redis; the README's feature status says what was checked there.
 
 ## Diagram
 

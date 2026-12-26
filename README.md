@@ -2,7 +2,9 @@
 
 An internal LLM gateway for a company where many product teams call several LLM providers directly. One OpenAI-compatible API in front of the providers, with routing, fallbacks, caching, guardrails, budgets, a prompt registry, evals and tracing, plus a reference refund-resolution agent that runs on it.
 
-> **Status, 26 Dec 2026.** Every mandatory requirement (M1 to M8), the three good-to-haves and the three bonus items are built and pass 154 automated tests on **mock providers**. M1 to M5 have also been checked from outside against two **real providers** (Anthropic direct, and OpenRouter serving OpenAI's GPT models and embeddings): 86 black-box checks, all passing. M6 to M8, shadow traffic, A/B routing and the MCP server have run only on mocks. There is no deployment yet. [Feature status](#feature-status) says, per item, exactly what was run. The design is in [ARCHITECTURE.md](ARCHITECTURE.md).
+> **Live: https://gateway-production-2b69fe62.up.railway.app**
+>
+> **Status, 26 Dec 2026.** Every mandatory requirement (M1 to M8), the three good-to-haves and the three bonus items are built and pass 154 automated tests on mock providers. On the live deployment, with two real providers (Anthropic direct, and OpenRouter serving OpenAI's GPT models and embeddings): 86 black-box checks of M1 to M5 all pass, an eval run compared two prompt versions on two models, the refund agent completed a three-tool refund, and its traces, the dashboard and the MCP server returned the data. Shadow traffic and A/B routing have run only on mocks. [Feature status](#feature-status) says, per item, exactly what was run. The design is in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## The problem
 
@@ -265,6 +267,17 @@ curl -s -X POST localhost:8081/admin/api/prompts/refund-classifier/promote -H "$
   -H 'Content-Type: application/json' -d '{"version": 2}'        # make the winner live
 ```
 
+That run on the live deployment, 26 Dec 2026 (14 tickets per cell, `contains` scorer, no errors):
+
+| Prompt version | Model | Accuracy | Avg latency | Cost for 14 |
+| --- | --- | --- | --- | --- |
+| v1 (one-line instruction) | `claude-haiku-5-5` | 92.9% | 493 ms | ₹0.014 |
+| v1 | `openai/gpt-6-luna` | 85.7% | 517 ms | ₹0.011 |
+| v2 (explicit policy rules) | `claude-haiku-5-5` | 92.9% | 382 ms | ₹0.036 |
+| v2 | `openai/gpt-6-luna` | 100.0% | 447 ms | ₹0.024 |
+
+One run of 14 items is a small sample: a single ticket is 7 points. v2 costs about twice as much because its prompt is longer. Version 1 is still the live version.
+
 ## Load test
 
 `scripts/loadtest.py` opens 50 concurrent streams against a gateway whose provider time is known exactly (the mock provider with a fixed 300 ms delay before its first token), and reports the gateway's overhead: time to first byte seen by the client minus that fixed delay. Measured from outside, it includes HTTP parsing and loopback time, so it is an upper bound.
@@ -284,13 +297,13 @@ Results on 26 Dec 2026: one gateway process on an Apple-silicon laptop, Postgres
 
 The gateway's own measurement (`X-Tomato-Overhead-Ms`) was lower: p95 8.8 ms with the cache lookup and 1.5 ms without. Both runs are under the 50 ms target. The difference between the rows is the cache lookup: every request here is a distinct question, so each one computes an embedding, runs a vector search and then misses. With no provider keys the embedding is the local stand-in (a hash computed in the gateway process), not a call to an embedding API; with a real provider that call's time counts as provider time, not overhead.
 
-What this does not show: behaviour on a deployment or with more than one gateway process. In the separate real-provider run described under [Other checks](#other-checks), the gateway's own overhead p95 over 156 requests was 43.8 ms; that run was sequential checks, not a load test.
+What this does not show: behaviour on a deployment or with more than one gateway process. In the local real-provider run described under [Other checks](#other-checks), the gateway's own overhead p95 over 156 requests was 43.8 ms. On the live deployment the same figure over 224 mixed requests was 232 ms: a plain request there measured 11 to 40 ms, while requests that retry a failed provider, wait on a backoff or go through the semantic cache count that time as overhead, and the stores are a network hop away. Neither run was a load test; the load test itself has not been run against the deployment.
 
 ## Other checks
 
 | Script | What it does | Run from this repository? |
 | --- | --- | --- |
-| `scripts/grader.py` | 86 black-box checks through the OpenAI SDK, using only the published contract and judging only by status codes, bodies and latency. Written for real providers | Yes, on 26 Dec 2026 against a local run of this repository with Anthropic and OpenRouter keys and default settings: **86 passed, 0 failed** (contract 5, gateway 36, resilience 10, limits 9, cache 6, guardrails 20). The run made 156 traced requests and cost about ₹0.39 by the gateway's own traces. It is not meaningful on the mock providers, which echo their input and cannot follow instructions |
+| `scripts/grader.py` | 86 black-box checks through the OpenAI SDK, using only the published contract and judging only by status codes, bodies and latency. Written for real providers | Yes, twice on 26 Dec 2026 with Anthropic and OpenRouter: against a local run, and against the live link. Both times **86 passed, 0 failed** (contract 5, gateway 36, resilience 10, limits 9, cache 6, guardrails 20). The local run made 156 traced requests and cost about ₹0.39 by the gateway's own traces. It is not meaningful on the mock providers, which echo their input and cannot follow instructions |
 | `scripts/check_providers.py` | Three tiny calls per catalog model to confirm ids and parameters | Yes, on 26 Dec 2026: a completion, a stream and a tool call passed on all four models (`claude-haiku-5-5`, `claude-sonnet-5`, `openai/gpt-6-luna`, `openai/gpt-6.2-sol`), and OpenRouter embeddings returned 1,536 dimensions |
 | `scripts/cache_calibration.py` | Similarity of paraphrases versus look-alikes on real embeddings, for choosing the threshold | No |
 
@@ -317,16 +330,16 @@ The brief's automated tests call these, so they must be kept exactly.
 | M3 | Budgets and rate limits: per-team token and ₹ budgets, per-key RPM, clear 429s, accurate usage accounting | Built. Passes its tests on the mock providers: per-key rate limit with `Retry-After`, ₹ and token budgets, holds under a concurrent burst, streamed usage billed, spend equal to the provider's token counts. On real providers: rate limit sequentially and under concurrency, budget exhaustion and its errors (9 checks) |
 | M4 | Semantic cache: embedding-based, configurable threshold and TTL, isolated per team, hit-rate metric | Built. Passes its tests with a stand-in embedder (it measures word overlap, not meaning): exact and similar hits, per-team isolation, per-team threshold and TTL, hit rate, no hit across different numbers or system prompts. On real embeddings with the model confirmation step: a repeat answered in 3 ms instead of about 2 s, no hit across teams, 4 of 5 paraphrases hit, 0 of 9 look-alike questions answered wrongly (6 checks) |
 | M5 | Guardrails: PII redaction (phone, email, Aadhaar, PAN), blocked topics, JSON-schema validation with one repair retry | Built. Passes its tests on the mock providers: the four PII patterns in messages, tool results and tool-call arguments; blocked topics by keyword and word list; schema validation, one repair, 422 when unrepairable. On real providers, with the model-based topic judge: PII patterns, blocked topics and JSON-schema output on flat and nested schemas, streamed and not (20 checks) |
-| M6 | Prompt registry and evals: versioned prompts, eval datasets, v1 vs v2 across 2 models, promote without deploy | Built. Passes its tests on the mock providers: immutable versions, variables, promotion picked up without a restart, an eval run of 2 versions × 2 models end to end with accuracy, latency and cost per cell. Accuracy on mocks is meaningless; a run on real models has not been done from this repository |
-| M7 | Observability: a trace per request (route, provider, tokens, ₹, latency, cache hit, fallback); dashboard with p50/p95 latency, error rate and spend by team | Built. Passes its tests on the mock providers: every request, stream, cache hit and rejection becomes a trace through the queue; a crashed worker's traces are recovered; redelivery stores once; a dead queue never fails a request. The dashboard page in the admin UI was opened against a local run and showed the figures the API returns |
-| M8 | Reference agent: refund agent with tools on a mock orders database, traces visible | Built. Passes its tests on the mock providers: the refund policy for all eight seeded orders, idempotent refunds, and the agent loop through the gateway with its traces grouped by session. The mock model takes a single tool step; a multi-step conversation on a real model has not been run from this repository |
+| M6 | Prompt registry and evals: versioned prompts, eval datasets, v1 vs v2 across 2 models, promote without deploy | Built. Passes its tests on the mock providers: immutable versions, variables, promotion picked up without a restart, an eval run of 2 versions × 2 models end to end with accuracy, latency and cost per cell. On the live deployment: `refund-classifier` v1 and v2 over the 14 seeded tickets on `claude-haiku-5-5` and `openai/gpt-6-luna`, 56 cells with no errors. See [the result](#prompt-registry-and-evals) |
+| M7 | Observability: a trace per request (route, provider, tokens, ₹, latency, cache hit, fallback); dashboard with p50/p95 latency, error rate and spend by team | Built. Passes its tests on the mock providers: every request, stream, cache hit and rejection becomes a trace through the queue; a crashed worker's traces are recovered; redelivery stores once; a dead queue never fails a request. The dashboard page in the admin UI was opened against a local run and showed the figures the API returns. On the live deployment the overview and trace APIs returned the traffic of the checks below, and the agent's three model calls were listed under its session |
+| M8 | Reference agent: refund agent with tools on a mock orders database, traces visible | Built. Passes its tests on the mock providers: the refund policy for all eight seeded orders, idempotent refunds, and the agent loop through the gateway with its traces grouped by session. The mock model takes a single tool step. On the live deployment, on Claude: asked to refund the cancelled order `ORD-1004`, the agent called `get_order`, `check_refund_eligibility` and `issue_refund`, and refunded ₹380 |
 | G1 | Admin UI for teams, keys, budgets and policies | Built. The admin API behind it is tested (teams, keys, revocation, routes, budgets applied without a restart); the page itself was opened in a browser against a local run (dashboard, teams and traces pages loaded with data and no console errors); it has no automated browser tests |
 | G2 | Load test: 50 concurrent streams, gateway overhead p95 under 50 ms | Built and run on a laptop against the mock provider: p95 overhead 22.6 ms measured from the client. See [Load test](#load-test) |
 | G3 | Shadow traffic to a candidate model with a comparison report | Built. Passes its tests on the mock providers: the copy runs after the response, is stored as its own trace linked to the real one, and the report compares latency, cost and text overlap. Not yet run against real providers from this repository |
-| Bonus | MCP server over the platform | Built. Four read-only tools over the traces, served at `/mcp` on the control plane behind the admin token, or over stdio. Tested by calling the tools and listing them over HTTP; not yet used from an MCP client against this repository |
+| Bonus | MCP server over the platform | Built. Four read-only tools over the traces, served at `/mcp` on the control plane behind the admin token, or over stdio. Tested by calling the tools and listing them over HTTP. On the live deployment a `tools/call` of `platform_health` over HTTP returned traffic, latency and both providers' breaker states; it has not been used from an MCP client application |
 | Bonus | A/B routing with online metrics | Built. Passes its tests on the mock providers: a sticky split of `auto` traffic between two models, with error rate, latency, cost and user votes per arm. Not yet run against real providers from this repository |
 | Bonus | PII detection for Hindi text | Built with M5: Devanagari digits and emails inside Hindi text are redacted. Unit-tested |
-| | Deployment (live link) | Not started. The Dockerfile builds and the five services have been run together locally |
+| | Deployment (live link) | Live on Railway: five services from one image, managed Postgres (with pgvector) and Redis. Only the gateway is public; it forwards `/admin`, `/agent` and `/mcp`. Railway health-checks the gateway on `/readyz` |
 
 ## Layout
 
@@ -378,14 +391,15 @@ tests/             run against real Postgres and Valkey
 
 ## Test logins
 
-There is no deployment yet. Locally:
+On the live deployment (https://gateway-production-2b69fe62.up.railway.app):
 
 | What | How to get in |
 | --- | --- |
-| Admin UI (http://localhost:8080) and admin API | Token `tomato-admin` (the `ADMIN_TOKEN` variable) |
-| A team API key | `curl -s -X POST localhost:8080/api/eval/team`, or the UI under **Teams** |
-| MCP server (`/mcp`) | The admin token as a bearer token |
-| Refund agent | Admin UI → **Refund agent** |
+| A team API key | `curl -s -X POST https://gateway-production-2b69fe62.up.railway.app/api/eval/team`. Teams created this way get a ₹5 budget unless `budget_inr` is given |
+| Admin UI (`/admin/`), admin API and MCP server (`/mcp`) | The admin token `ta_SnpyletuDoGkIO_mighX38Sj` |
+| Refund agent | Admin UI → **Refund agent**, or `POST /agent/chat` with the admin token |
+
+Running locally, the admin token is `tomato-admin` unless `ADMIN_TOKEN` is set, and the UI is at http://localhost:8080.
 
 Seeded on first start: the team `support-chat` (budget ₹500, policy `cheapest`, blocked topics `politics` and `gambling`), the prompts `refund-agent` and `refund-classifier`, the eval dataset `refund-tickets`, and orders `ORD-1001` to `ORD-1008`.
 
