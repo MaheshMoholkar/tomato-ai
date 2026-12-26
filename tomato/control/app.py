@@ -2,26 +2,51 @@
 
     uvicorn tomato.control.app:app --port 8081
 
-It owns the prompt registry, eval runs and the dashboards, and will own
-teams, keys, budgets and routing policies. It is never on the path of an LLM
-request: if this service is down, the gateway keeps serving with the
-configuration it has. The two only meet in Postgres and Redis.
+It owns the prompt registry, eval runs, the dashboards and the MCP endpoint,
+and will own teams, keys, budgets and routing policies. It is never on the path of an LLM request: if this
+service is down, the gateway keeps serving with the configuration it has.
+The two only meet in Postgres (config, traces) and Redis (live spend).
 """
 import difflib
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 
-from tomato import db, kv, seed
+from mcp.server.transport_security import TransportSecuritySettings
+
+from tomato import db, kv, mcp_server, seed
 from tomato.catalog import MODELS
 from tomato.config import settings
+
+# The MCP server as an ASGI app answering at /mcp. Stateless JSON mode: each tool
+# call is one plain HTTP request and response, which passes through any proxy.
+mcp_app = mcp_server.server.streamable_http_app(
+    streamable_http_path="/mcp", stateless_http=True, json_response=True,
+    # We authenticate with the admin token instead of restricting by Host header.
+    transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+)
+
+
+async def mcp_with_auth(scope, receive, send):
+    """Everything that reaches this point is unmatched by the routes above, so it is
+    either an MCP call (admin token required) or a 404."""
+    if scope["type"] == "http":
+        headers = dict(scope.get("headers") or [])
+        token = headers.get(b"authorization", b"").decode().removeprefix("Bearer ").strip()
+        if scope.get("path") != "/mcp" or token != settings.admin_token:
+            status = 404 if scope.get("path") != "/mcp" else 401
+            await send({"type": "http.response.start", "status": status, "headers": [(b"content-type", b"application/json")]})
+            await send({"type": "http.response.body", "body": b'{"detail":"not found"}' if status == 404 else b'{"detail":"admin token required"}'})
+            return
+    await mcp_app(scope, receive, send)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await db.init_db()
     await seed.seed()
-    yield
+    async with mcp_server.server.session_manager.run():
+        yield
     await kv.close_kv()
     await db.close_db()
 
@@ -245,8 +270,6 @@ async def get_trace(trace_id: str):
     return dict(row)
 
 
-# -------------------------------------------------------- experiments -----
-
 @app.get("/admin/api/shadow", dependencies=[Depends(admin)])
 async def shadow_report():
     """G3: live model vs shadow candidate, on the same real requests."""
@@ -299,8 +322,6 @@ async def ab_report(hours: float = 24):
            GROUP BY t.name, tr.variant, tr.model ORDER BY t.name, tr.variant""", hours * 3600))
 
 
-# ------------------------------------------------------ reference app -----
-
 @app.get("/admin/api/orders", dependencies=[Depends(admin)])
 async def list_orders():
     """The mock orders database the refund agent works on (customer phone numbers masked)."""
@@ -308,3 +329,7 @@ async def list_orders():
         """SELECT o.id, o.customer_name, o.restaurant, o.items, o.amount_inr, o.status, o.issue,
                   o.delivered_late_min, r.amount_inr AS refunded_inr, r.status AS refund_status
            FROM orders o LEFT JOIN refunds r ON r.order_id = o.id ORDER BY o.id"""))
+
+
+# Last: the MCP endpoint (bonus). Mounted at the root so its own path (/mcp) stays intact.
+app.mount("/", mcp_with_auth)

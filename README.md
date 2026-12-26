@@ -144,6 +144,19 @@ The threshold (`cache_threshold`), lifetime (`cache_ttl_s`) and an on/off switch
 
 **JSON-schema output.** With `response_format: {"type": "json_schema", ...}` the schema is added to the prompt, the answer is validated, and on failure the model gets one repair attempt with the validation errors. Still invalid is a 422 `schema_validation_failed`, never bad data. A streamed request with a schema is buffered, validated, then replayed as a stream. An unusable schema is rejected with a 400 before any model call.
 
+## MCP server
+
+The platform's own operational data is exposed as tools for an AI assistant, so "which team spent the most yesterday?" is answered by a query and not a guess. Every tool is read-only.
+
+| Tool | Answers |
+| --- | --- |
+| `spend_by_team(day)` | Spend, requests and tokens per team on one day (India time), highest first |
+| `team_usage(team, hours)` | One team's requests, spend, latency percentiles, errors, cache hits and models |
+| `platform_health(hours)` | Traffic, latency, error rate, fallbacks and each provider's breaker state |
+| `recent_errors(limit)` | The latest failed requests with team, provider and message |
+
+It runs over HTTP at `/mcp` on the control plane (stateless JSON, admin token as the bearer token), or over stdio for a local assistant with `uv run python -m tomato.mcp_server`.
+
 ## Experiments: shadow traffic and A/B routing
 
 **Shadow traffic (G3).** A team can name a candidate model and a rate. After a request has been answered, a copy goes to the candidate in the background. The caller never waits for it, never sees its answer and is not billed for it. The result is stored as its own trace linked to the real one, and `GET /admin/api/shadow` compares the two on the same real requests: latency, cost and a text-overlap score.
@@ -266,6 +279,7 @@ The brief's automated tests call these, so they must be kept exactly.
 | G1 | Admin UI for teams, keys, budgets and policies | Not started |
 | G2 | Load test: 50 concurrent streams, gateway overhead p95 under 50 ms | Not started |
 | G3 | Shadow traffic to a candidate model with a comparison report | Built. Passes its tests on the mock providers: the copy runs after the response, is stored as its own trace linked to the real one, and the report compares latency, cost and text overlap. Not yet run against real providers from this repository |
+| Bonus | MCP server over the platform | Built. Four read-only tools over the traces, served at `/mcp` on the control plane behind the admin token, or over stdio. Tested by calling the tools and listing them over HTTP; not yet used from an MCP client against this repository |
 | Bonus | A/B routing with online metrics | Built. Passes its tests on the mock providers: a sticky split of `auto` traffic between two models, with error rate, latency, cost and user votes per arm. Not yet run against real providers from this repository |
 | Bonus | PII detection for Hindi text | Built with M5: Devanagari digits and emails inside Hindi text are redacted. Unit-tested |
 | | Deployment (live link) | Not started |
@@ -280,6 +294,7 @@ tomato/
   agent/
     app.py         the refund agent: an OpenAI SDK client of the gateway, in a tool loop
     tools.py       its tools over the mock orders database; the refund policy lives here
+  mcp_server.py    read-only MCP tools over the traces
   control/app.py   the control plane: admin API for prompts, datasets and evals
   workers/
     eval_runner.py claims queued eval runs and executes them through the gateway
