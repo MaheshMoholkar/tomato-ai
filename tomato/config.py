@@ -80,6 +80,8 @@ class Settings:
     # --- service wiring ---
     admin_token = os.environ.get("ADMIN_TOKEN", "tomato-admin")
     gateway_url = os.environ.get("GATEWAY_URL", "http://localhost:8080")
+    control_url = os.environ.get("CONTROL_URL", "http://localhost:8081")
+    agent_url = os.environ.get("AGENT_URL", "http://localhost:8082")
 
     # --- the brief's test hooks ---
     enable_eval_hooks = _flag("ENABLE_EVAL_HOOKS")

@@ -2,21 +2,28 @@
 
     uvicorn tomato.control.app:app --port 8081
 
-It owns the prompt registry, eval runs, the dashboards and the MCP endpoint,
-and will own teams, keys, budgets and routing policies. It is never on the path of an LLM request: if this
+It owns teams, keys, budgets, routing policies, the prompt registry, eval
+runs and the dashboards. It is never on the path of an LLM request: if this
 service is down, the gateway keeps serving with the configuration it has.
 The two only meet in Postgres (config, traces) and Redis (live spend).
 """
 import difflib
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse
 
 from mcp.server.transport_security import TransportSecuritySettings
 
-from tomato import db, kv, mcp_server, seed
+from tomato import auth, db, kv, mcp_server, seed
 from tomato.catalog import MODELS
 from tomato.config import settings
+from tomato.gateway import limits
+from tomato.gateway.router import POLICY_ALIASES
+
+STATIC = Path(__file__).parent / "static"
+
 
 # The MCP server as an ASGI app answering at /mcp. Stateless JSON mode: each tool
 # call is one plain HTTP request and response, which passes through any proxy.
@@ -65,9 +72,116 @@ def rows(records) -> list[dict]:
     return [dict(r) for r in records]
 
 
+async def team_or_404(team_id: str) -> dict:
+    try:
+        row = await db.pool().fetchrow("SELECT * FROM teams WHERE id = $1", team_id)
+    except Exception:
+        row = None
+    if row is None:
+        raise HTTPException(404, "team not found")
+    return dict(row)
+
+
+# ----------------------------------------------------------------- UI ------
+
+@app.get("/admin/")
+async def index():
+    return FileResponse(STATIC / "index.html")
+
+
 @app.get("/healthz")
 async def healthz():
     return {"ok": True}
+
+
+# -------------------------------------------------------------- teams ------
+
+@app.get("/admin/api/teams", dependencies=[Depends(admin)])
+async def list_teams():
+    teams = rows(await db.pool().fetch("SELECT * FROM teams ORDER BY created_at"))
+    keys = rows(await db.pool().fetch(
+        "SELECT id, team_id, name, key_prefix, rpm, revoked, created_at FROM api_keys ORDER BY created_at"))
+    routes = rows(await db.pool().fetch("SELECT * FROM routes ORDER BY name"))
+    for team in teams:
+        team["keys"] = [k for k in keys if k["team_id"] == team["id"]]
+        team["routes"] = [r for r in routes if r["team_id"] == team["id"]]
+        team["usage"] = await limits.usage(str(team["id"]))  # live counters from Redis
+    return teams
+
+
+@app.post("/admin/api/teams", dependencies=[Depends(admin)])
+async def create_team(body: dict):
+    name = (body.get("name") or "").strip()
+    if not name:
+        raise HTTPException(400, "name is required")
+    try:
+        return await auth.create_team(
+            name, rpm=body.get("rpm"), budget_inr=body.get("budget_inr"), token_budget=body.get("token_budget"),
+            blocked_topics=body.get("blocked_topics") or [],
+            default_policy=POLICY_ALIASES.get(body.get("default_policy") or "", "cheapest"),
+        )
+    except Exception as error:
+        raise HTTPException(409, f"could not create team: {error}")
+
+
+EDITABLE = {"budget_inr", "token_budget", "blocked_topics", "default_policy", "cache_enabled", "cache_threshold",
+            "cache_ttl_s", "shadow_model", "shadow_rate", "ab_model_a", "ab_model_b", "ab_percent_b"}
+
+
+@app.patch("/admin/api/teams/{team_id}", dependencies=[Depends(admin)])
+async def update_team(team_id: str, body: dict):
+    await team_or_404(team_id)
+    changes = {k: v for k, v in body.items() if k in EDITABLE}
+    if "default_policy" in changes:
+        changes["default_policy"] = POLICY_ALIASES.get(changes["default_policy"], "cheapest")
+    for column in ("shadow_model", "ab_model_a", "ab_model_b"):
+        if changes.get(column) == "":
+            changes[column] = None
+        if changes.get(column) and changes[column] not in MODELS:
+            raise HTTPException(400, f"unknown model: {changes[column]}")
+    if not changes:
+        raise HTTPException(400, "nothing to update")
+    # Column names come from the EDITABLE allow-list, never from the request, so this is injection-safe.
+    assignments = ", ".join(f"{column} = ${i}" for i, column in enumerate(changes, start=2))
+    await db.pool().execute(f"UPDATE teams SET {assignments} WHERE id = $1", team_id, *changes.values())
+    return await team_or_404(team_id)
+
+
+@app.post("/admin/api/teams/{team_id}/keys", dependencies=[Depends(admin)])
+async def create_key(team_id: str, body: dict):
+    await team_or_404(team_id)
+    key = auth.new_key()
+    await db.pool().execute(
+        "INSERT INTO api_keys (team_id, name, key_hash, key_prefix, rpm) VALUES ($1, $2, $3, $4, $5)",
+        team_id, body.get("name") or "default", auth.hash_key(key), key[:10], body.get("rpm"),
+    )
+    return {"api_key": key, "note": "Shown once. Only its hash is stored."}
+
+
+@app.delete("/admin/api/keys/{key_id}", dependencies=[Depends(admin)])
+async def revoke_key(key_id: str):
+    await db.pool().execute("UPDATE api_keys SET revoked = true WHERE id = $1", key_id)
+    return {"revoked": True}
+
+
+@app.put("/admin/api/teams/{team_id}/routes", dependencies=[Depends(admin)])
+async def set_route(team_id: str, body: dict):
+    await team_or_404(team_id)
+    name, policy = (body.get("name") or "").strip(), POLICY_ALIASES.get(body.get("policy") or "")
+    if not name or not policy:
+        raise HTTPException(400, "name and a valid policy (cheapest, fastest, quality) are required")
+    await db.pool().execute(
+        """INSERT INTO routes (team_id, name, policy) VALUES ($1, $2, $3)
+           ON CONFLICT (team_id, name) DO UPDATE SET policy = EXCLUDED.policy""",
+        team_id, name, policy,
+    )
+    return {"name": name, "policy": policy}
+
+
+@app.delete("/admin/api/teams/{team_id}/routes/{name}", dependencies=[Depends(admin)])
+async def delete_route(team_id: str, name: str):
+    await db.pool().execute("DELETE FROM routes WHERE team_id = $1 AND name = $2", team_id, name)
+    return {"deleted": True}
 
 
 @app.get("/admin/api/models", dependencies=[Depends(admin)])

@@ -2,7 +2,7 @@
 
 An internal LLM gateway for a company where many product teams call several LLM providers directly. One OpenAI-compatible API in front of the providers, with routing, fallbacks, caching, guardrails, budgets, a prompt registry, evals and tracing, plus a reference refund-resolution agent that runs on it.
 
-> **Status: work in progress.** M1 to M8 (gateway API, routing and resilience, budgets and rate limits, semantic cache, guardrails, prompt registry and evals) M7 (observability) and M8 (the reference agent) are built and tested on mock providers. The admin UI and the deployment are not started. See [Feature status](#feature-status) for exactly what has been run and how. The design is in [ARCHITECTURE.md](ARCHITECTURE.md).
+> **Status: work in progress.** M1 to M8 (gateway API, routing and resilience, budgets and rate limits, semantic cache, guardrails, prompt registry and evals) M7 (observability) and M8 (the reference agent) are built and tested on mock providers, along with the admin UI, shadow traffic, A/B routing and an MCP server. There is no deployment yet. See [Feature status](#feature-status) for exactly what has been run and how. The design is in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## The problem
 
@@ -18,7 +18,7 @@ An internal LLM gateway for a company where many product teams call several LLM 
 | Service | Role | Status |
 | --- | --- | --- |
 | Gateway (data plane) | OpenAI-compatible API, streaming and tool calls, on the hot path | Built (M1 to M5) |
-| Control plane + admin UI | Teams, API keys, budgets, routing policies, prompt registry | Admin API for prompts, datasets and evals. Teams, keys and the UI are not started |
+| Control plane + admin UI | Teams, API keys, budgets, routing policies, prompt registry | Built |
 | Trace worker | Gateway → queue → trace store, never blocks a request | Built |
 | Eval runner | Background jobs comparing prompt versions and models | Built |
 | Reference app | Refund-resolution agent that reaches LLMs only through the gateway | Built |
@@ -143,6 +143,24 @@ The threshold (`cache_threshold`), lifetime (`cache_ttl_s`) and an on/off switch
 **Blocked topics.** A team's list is checked in tiers: the topic named outright is blocked at once; otherwise a small model judges the meaning; if there is no judge or it fails, a list of unambiguous words decides and anything it does not catch is allowed. A blocked request is a 400 `blocked_topic`.
 
 **JSON-schema output.** With `response_format: {"type": "json_schema", ...}` the schema is added to the prompt, the answer is validated, and on failure the model gets one repair attempt with the validation errors. Still invalid is a 422 `schema_validation_failed`, never bad data. A streamed request with a schema is buffered, validated, then replayed as a stream. An unusable schema is rejected with a 400 before any model call.
+
+## Admin UI and one public URL
+
+The control plane serves a single-page admin UI at `/admin/`: an overview dashboard (p50 and p95 latency, error rate, cache hit rate, spend by team), teams with their keys, budgets, policies and routes, traces, the prompt registry, evals, the shadow and A/B reports, and a chat with the refund agent. Sign in with the admin token.
+
+Everything the UI does goes through the admin API, which can be used directly:
+
+| Call | Does |
+| --- | --- |
+| `GET /admin/api/teams` | Teams with keys (prefix only), routes and live usage |
+| `POST /admin/api/teams` `{name, rpm, budget_inr, token_budget, blocked_topics, default_policy}` | Creates a team and returns its key, once |
+| `PATCH /admin/api/teams/{id}` | Changes budgets, policy, blocked topics, cache, shadow and A/B settings |
+| `POST /admin/api/teams/{id}/keys`, `DELETE /admin/api/keys/{id}` | Adds a key; revokes one |
+| `PUT /admin/api/teams/{id}/routes` `{name, policy}` | Gives a named use case its own policy |
+
+Changes reach the gateway within its 5 second config cache, with no restart.
+
+The gateway is the only service that needs to be public. Paths it does not own (`/admin`, `/agent`, `/mcp`) are forwarded to the service that does, so the whole platform has one URL. Forwarding is not on the LLM path: if the control plane is down, `/admin` returns a 502 and completions are unaffected.
 
 ## MCP server
 
@@ -276,7 +294,7 @@ The brief's automated tests call these, so they must be kept exactly.
 | M6 | Prompt registry and evals: versioned prompts, eval datasets, v1 vs v2 across 2 models, promote without deploy | Built. Passes its tests on the mock providers: immutable versions, variables, promotion picked up without a restart, an eval run of 2 versions × 2 models end to end with accuracy, latency and cost per cell. Accuracy on mocks is meaningless; a run on real models has not been done from this repository. There is no UI yet, only the admin API |
 | M7 | Observability: a trace per request (route, provider, tokens, ₹, latency, cache hit, fallback); dashboard with p50/p95 latency, error rate and spend by team | Built. Passes its tests on the mock providers: every request, stream, cache hit and rejection becomes a trace through the queue; a crashed worker's traces are recovered; redelivery stores once; a dead queue never fails a request. The dashboard is an API (`/admin/api/overview`) with no UI yet |
 | M8 | Reference agent: refund agent with tools on a mock orders database, traces visible | Built. Passes its tests on the mock providers: the refund policy for all eight seeded orders, idempotent refunds, and the agent loop through the gateway with its traces grouped by session. The mock model takes a single tool step; a multi-step conversation on a real model has not been run from this repository |
-| G1 | Admin UI for teams, keys, budgets and policies | Not started |
+| G1 | Admin UI for teams, keys, budgets and policies | Built. The admin API behind it is tested (teams, keys, revocation, routes, budgets applied without a restart); the page itself is served and has been opened by hand, not tested in a browser automatically |
 | G2 | Load test: 50 concurrent streams, gateway overhead p95 under 50 ms | Not started |
 | G3 | Shadow traffic to a candidate model with a comparison report | Built. Passes its tests on the mock providers: the copy runs after the response, is stored as its own trace linked to the real one, and the report compares latency, cost and text overlap. Not yet run against real providers from this repository |
 | Bonus | MCP server over the platform | Built. Four read-only tools over the traces, served at `/mcp` on the control plane behind the admin token, or over stdio. Tested by calling the tools and listing them over HTTP; not yet used from an MCP client against this repository |
@@ -295,7 +313,9 @@ tomato/
     app.py         the refund agent: an OpenAI SDK client of the gateway, in a tool loop
     tools.py       its tools over the mock orders database; the refund policy lives here
   mcp_server.py    read-only MCP tools over the traces
-  control/app.py   the control plane: admin API for prompts, datasets and evals
+  control/
+    app.py         the control plane: admin API for teams, keys, routes, prompts, evals, dashboards
+    static/        the admin UI, one self-contained page
   workers/
     eval_runner.py claims queued eval runs and executes them through the gateway
     trace_worker.py reads the trace stream and writes batches to Postgres
@@ -318,6 +338,7 @@ tomato/
     resilience.py  the retry, backoff and fallback loop
     breaker.py     per-provider circuit breaker
     hooks.py       the brief's test hooks, mounted only when enabled
+    edge.py        forwards /admin, /agent and /mcp to the service that owns them
     errors.py      the OpenAI error envelope
     providers/     one adapter per upstream API, plus the mock used in tests
 tests/             run against real Postgres and Valkey
@@ -325,7 +346,16 @@ tests/             run against real Postgres and Valkey
 
 ## Test logins
 
-There is no deployment yet. Locally, a team key comes from `POST /api/eval/team` (see [Run it](#run-it)), and the admin API takes the token in `ADMIN_TOKEN` (`tomato-admin` by default).
+There is no deployment yet. Locally:
+
+| What | How to get in |
+| --- | --- |
+| Admin UI (http://localhost:8080) and admin API | Token `tomato-admin` (the `ADMIN_TOKEN` variable) |
+| A team API key | `curl -s -X POST localhost:8080/api/eval/team`, or the UI under **Teams** |
+| MCP server (`/mcp`) | The admin token as a bearer token |
+| Refund agent | Admin UI → **Refund agent** |
+
+Seeded on first start: the team `support-chat` (budget ₹500, policy `cheapest`, blocked topics `politics` and `gambling`), the prompts `refund-agent` and `refund-classifier`, the eval dataset `refund-tickets`, and orders `ORD-1001` to `ORD-1008`.
 
 ## AI usage log
 

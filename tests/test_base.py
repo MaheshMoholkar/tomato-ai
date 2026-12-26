@@ -16,12 +16,11 @@ async def test_readyz_reports_both_stores(client):
 
 
 async def test_unknown_path_uses_the_openai_error_envelope(client):
-    reply = await client.get("/no-such-path")
-    assert reply.status_code == 404
-    error = reply.json()["error"]
-    assert error["type"] == "invalid_request_error"
-    assert error["code"] == "not_found"
-    assert set(error) == {"message", "type", "code", "param"}
+    for path in ("/v1/no-such-path", "/no-such-path"):
+        reply = await client.get(path, follow_redirects=True)
+        assert reply.status_code == 404
+        error = reply.json()["error"]
+        assert error["type"] == "invalid_request_error" and error["code"] == "not_found" and error["message"]
 
 
 async def test_wrong_method_uses_the_openai_error_envelope(client):

@@ -12,7 +12,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from tomato import db, kv
 from tomato.catalog import MODELS
 from tomato.config import settings
-from tomato.gateway import chat, hooks, router as routing, tracing
+from tomato.gateway import chat, edge, hooks, router as routing, tracing
 from tomato.gateway.breaker import breaker_for
 from tomato.gateway.errors import GatewayError, envelope, gateway_error_handler
 from tomato.gateway.providers import PROVIDERS, load_providers
@@ -56,6 +56,7 @@ async def unexpected_error(request, error: Exception):
 
 
 @app.get("/healthz")
+@app.get("/health")
 async def healthz():
     """Liveness only: the process is up. Says nothing about Postgres or Redis."""
     return {"ok": True}
@@ -90,3 +91,7 @@ async def status():
         ],
         "eval_hooks": settings.enable_eval_hooks,
     }
+
+
+# Last, so it only catches what the gateway itself does not handle.
+app.include_router(edge.router)

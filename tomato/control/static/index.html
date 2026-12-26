@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tomato AI Platform</title>
+<style>
+  :root { --bg:#f6f5f2; --card:#fff; --ink:#1d1c1a; --muted:#6b6862; --line:#e4e1da; --accent:#d9381e; --ok:#1f8a4c; --warn:#b7791f; --bad:#c53030; --mono:ui-monospace,SFMono-Regular,Menlo,monospace; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#161513; --card:#201f1c; --ink:#eceae4; --muted:#9a968d; --line:#33312c; } }
+  * { box-sizing:border-box; }
+  body { margin:0; font:14px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif; background:var(--bg); color:var(--ink); }
+  header { display:flex; align-items:center; gap:18px; padding:10px 20px; border-bottom:1px solid var(--line); background:var(--card); flex-wrap:wrap; }
+  header h1 { font-size:16px; margin:0; } header h1 span { color:var(--accent); }
+  nav { display:flex; gap:2px; flex-wrap:wrap; }
+  nav button { border:0; background:none; color:var(--muted); padding:7px 11px; border-radius:6px; cursor:pointer; font:inherit; }
+  nav button.on { background:var(--bg); color:var(--ink); font-weight:600; }
+  main { max-width:1180px; margin:0 auto; padding:20px; }
+  h2 { font-size:15px; margin:22px 0 8px; } h2:first-child { margin-top:0; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px; margin-bottom:14px; }
+  .tiles { display:grid; grid-template-columns:repeat(auto-fit,minmax(140px,1fr)); gap:10px; margin-bottom:14px; }
+  .tile { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:12px; }
+  .tile b { display:block; font-size:21px; font-variant-numeric:tabular-nums; } .tile small { color:var(--muted); }
+  table { width:100%; border-collapse:collapse; font-variant-numeric:tabular-nums; }
+  th, td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { color:var(--muted); font-weight:500; font-size:12px; } tr.click { cursor:pointer; } tr.click:hover { background:var(--bg); }
+  .scroll { overflow-x:auto; }
+  input, select, textarea, button.btn { font:inherit; color:inherit; background:var(--card); border:1px solid var(--line); border-radius:6px; padding:6px 9px; }
+  textarea { width:100%; min-height:110px; font-family:var(--mono); font-size:12.5px; }
+  button.btn { cursor:pointer; } button.btn.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin:6px 0; } .grow { flex:1; min-width:160px; }
+  .pill { display:inline-block; padding:1px 7px; border-radius:99px; font-size:12px; border:1px solid var(--line); }
+  .ok { color:var(--ok); } .warn { color:var(--warn); } .bad { color:var(--bad); } .muted { color:var(--muted); }
+  code, pre { font-family:var(--mono); font-size:12.5px; } pre { background:var(--bg); padding:10px; border-radius:8px; overflow:auto; white-space:pre-wrap; word-break:break-word; margin:6px 0; }
+  .bar { height:6px; background:var(--line); border-radius:3px; overflow:hidden; } .bar i { display:block; height:100%; background:var(--accent); }
+  dialog { border:1px solid var(--line); border-radius:12px; background:var(--card); color:var(--ink); width:min(860px,94vw); max-height:88vh; padding:18px; }
+  dialog::backdrop { background:rgba(0,0,0,.45); }
+  .chat { display:flex; flex-direction:column; gap:8px; max-height:420px; overflow:auto; padding:4px; }
+  .msg { padding:8px 11px; border-radius:10px; max-width:85%; white-space:pre-wrap; } .msg.user { align-self:flex-end; background:var(--accent); color:#fff; }
+  .msg.bot { align-self:flex-start; background:var(--bg); } .msg.tool { align-self:flex-start; font-family:var(--mono); font-size:12px; color:var(--muted); border:1px dashed var(--line); }
+  .cols { display:grid; grid-template-columns:1fr 1fr; gap:14px; } @media (max-width:820px) { .cols { grid-template-columns:1fr; } }
+  svg text { fill:var(--muted); font-size:10px; }
+</style>
+</head>
+<body>
+<header>
+  <h1><span>●</span> Tomato AI Platform</h1>
+  <nav id="nav"></nav>
+  <span style="flex:1"></span>
+  <button class="btn" id="logout">Sign out</button>
+</header>
+<main id="view"></main>
+<dialog id="dialog"></dialog>
+
+<script>
+const $ = (sel) => document.querySelector(sel);
+const view = $('#view'), dialog = $('#dialog');
+// Every dynamic value goes through esc() before it touches innerHTML.
+const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const num = (v, d = 0) => v == null ? '–' : Number(v).toLocaleString('en-IN', {maximumFractionDigits: d});
+const inr = (v, d = 4) => '₹' + num(v ?? 0, d);
+const pct = (a, b) => b ? (100 * a / b).toFixed(1) + '%' : '–';
+const when = (t) => new Date(t).toLocaleTimeString();
+let token = localStorage.getItem('tomato_admin') || '';
+
+async function api(path, options = {}) {
+  const reply = await fetch(path, {...options, headers: {'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json', ...(options.headers || {})},
+    body: options.body ? JSON.stringify(options.body) : undefined});
+  if (reply.status === 401) { login(); throw new Error('sign in'); }
+  const data = await reply.json().catch(() => ({}));
+  if (!reply.ok) throw new Error(data.detail || data.error?.message || 'HTTP ' + reply.status);
+  return data;
+}
+const fail = (e) => { if (e.message !== 'sign in') alert(e.message); };
+
+function login() {
+  view.innerHTML = `<div class="card" style="max-width:420px;margin:60px auto">
+    <h2>Sign in</h2><p class="muted">Enter the admin token. The demo token is in the README (<code>tomato-admin</code> unless changed).</p>
+    <form class="row" id="loginForm"><input class="grow" id="tok" type="password" placeholder="Admin token" autofocus><button class="btn primary">Sign in</button></form></div>`;
+  $('#loginForm').onsubmit = (e) => { e.preventDefault(); token = $('#tok').value.trim(); localStorage.setItem('tomato_admin', token); go(current); };
+}
+$('#logout').onclick = () => { token = ''; localStorage.removeItem('tomato_admin'); login(); };
+
+function table(columns, items, onRow) {
+  if (!items.length) return '<p class="muted">Nothing here yet.</p>';
+  const head = columns.map((c) => `<th>${esc(c[0])}</th>`).join('');
+  const body = items.map((item, i) => `<tr ${onRow ? `class="click" data-i="${i}"` : ''}>${columns.map((c) => `<td>${c[1](item)}</td>`).join('')}</tr>`).join('');
+  return `<div class="scroll"><table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>`;
+}
+function bindRows(root, items, handler) { root.querySelectorAll('tr.click').forEach((tr) => tr.onclick = () => handler(items[+tr.dataset.i])); }
+const statusPill = (s) => `<span class="pill ${s >= 500 ? 'bad' : s >= 400 ? 'warn' : 'ok'}">${esc(s)}</span>`;
+
+// ------------------------------------------------------------ dashboard
+async function dashboard() {
+  const hours = +(localStorage.getItem('hours') || 24);
+  const [o, status] = await Promise.all([api('/admin/api/overview?hours=' + hours), fetch('/api/status').then((r) => r.json()).catch(() => ({providers: {}, models: []}))]);
+  const t = o.totals, stats = [
+    ['Requests', num(t.requests)], ['p50 latency', num(t.p50_ms) + ' ms'], ['p95 latency', num(t.p95_ms) + ' ms'],
+    ['Error rate (5xx)', pct(t.errors, t.requests)], ['Rejected (4xx)', pct(t.rejected, t.requests)],
+    ['Cache hit rate', pct(t.cache_hits, t.cache_lookups)], ['Fallbacks', num(t.fallbacks)],
+    ['Gateway overhead p95', num(t.overhead_p95_ms, 1) + ' ms'], ['Spend', inr(t.spend_inr, 2)], ['Tokens', num(t.tokens)]];
+  const max = Math.max(1, ...o.series.map((s) => +s.requests)), w = 1100, h = 110, slot = w / Math.max(24, o.series.length), bw = Math.max(2, slot - 2);
+  const bars = o.series.map((s, i) => { const x = i * slot, bh = h * s.requests / max, eh = h * s.errors / max;
+    return `<rect x="${x}" y="${h - bh}" width="${bw}" height="${bh}" fill="var(--accent)" opacity=".75"><title>${esc(when(s.bucket))}: ${s.requests} requests, p95 ${s.p95_ms} ms</title></rect><rect x="${x}" y="${h - eh}" width="${bw}" height="${eh}" fill="var(--bad)"></rect>`; }).join('');
+  const agg = [['Requests', (r) => num(r.requests)], ['p50 ms', (r) => num(r.p50_ms)], ['p95 ms', (r) => num(r.p95_ms)], ['Errors', (r) => pct(r.errors, r.requests)],
+    ['Cache hits', (r) => pct(r.cache_hits, r.cache_lookups)], ['Fallbacks', (r) => num(r.fallbacks)], ['Tokens', (r) => num(r.tokens)], ['Spend', (r) => inr(r.spend_inr)]];
+  view.innerHTML = `
+    <div class="row"><h2 style="margin:0">Dashboard</h2><span style="flex:1"></span>
+      <select id="hours">${[1, 6, 24, 168].map((x) => `<option value="${x}" ${x === hours ? 'selected' : ''}>last ${x === 168 ? '7 days' : x + ' h'}</option>`).join('')}</select>
+      <button class="btn" id="refresh">Refresh</button></div>
+    <div class="tiles">${stats.map((s) => `<div class="tile"><small>${s[0]}</small><b>${s[1]}</b></div>`).join('')}</div>
+    <div class="card"><small class="muted">Requests over time (red = 5xx errors)</small><svg viewBox="0 0 ${w} ${h}" width="100%" height="${h}" preserveAspectRatio="none">${bars}</svg></div>
+    <div class="card"><h2>Spend and latency by team</h2>${table([['Team', (r) => esc(r.team)], ...agg], o.by_team)}</div>
+    <div class="cols">
+      <div class="card"><h2>By model</h2>${table([['Provider', (r) => esc(r.provider)], ['Model', (r) => esc(r.model)], ...agg.slice(0, 4), agg[7]], o.by_model)}</div>
+      <div class="card"><h2>By route</h2>${table([['Route', (r) => esc(r.route)], ...agg.slice(0, 4), agg[7]], o.by_route)}</div>
+    </div>
+    <div class="card"><h2>Providers and circuit breakers (this gateway instance)</h2>
+      ${table([['Provider', (p) => esc(p[0])], ['Breaker', (p) => `<span class="pill ${p[1].state === 'closed' ? 'ok' : p[1].state === 'open' ? 'bad' : 'warn'}">${esc(p[1].state)}</span>`], ['Recent failures', (p) => num(p[1].recent_failures)]], Object.entries(status.providers))}
+      <h2>Model catalog</h2>
+      ${table([['Model', (m) => esc(m.id)], ['Provider', (m) => esc(m.provider)], ['Tier', (m) => esc(m.tier)], ['Quality', (m) => num(m.quality)], ['$/1M in', (m) => num(m.input_usd, 2)], ['$/1M out', (m) => num(m.output_usd, 2)], ['Measured latency', (m) => num(m.latency_ms) + ' ms']], status.models)}</div>`;
+  $('#hours').onchange = (e) => { localStorage.setItem('hours', e.target.value); dashboard().catch(fail); };
+  $('#refresh').onclick = () => dashboard().catch(fail);
+}
+
+// --------------------------------------------------------------- traces
+async function traces(filter = {}) {
+  const query = new URLSearchParams({team: filter.team || '', session: filter.session || '', limit: 150});
+  const items = await api('/admin/api/traces?' + query);
+  view.innerHTML = `<div class="row"><h2 style="margin:0">Traces</h2><span style="flex:1"></span>
+      <input id="fTeam" placeholder="team name" value="${esc(filter.team)}"><input id="fSession" placeholder="session id" value="${esc(filter.session)}">
+      <button class="btn" id="apply">Filter</button></div>
+    <div class="card" id="list">${table([
+      ['Time', (r) => esc(when(r.ts))], ['Team', (r) => esc(r.team)], ['Route', (r) => esc(r.route)],
+      ['Provider / model', (r) => `${esc(r.provider || '–')}<br><small class="muted">${esc(r.model || '')}</small>`],
+      ['Status', (r) => statusPill(r.status)], ['Cache', (r) => `<span class="${String(r.cache).startsWith('hit') ? 'ok' : 'muted'}">${esc(r.cache)}</span>`],
+      ['Fallback', (r) => r.fallback ? '<span class="warn">yes</span>' : '<span class="muted">no</span>'],
+      ['Tokens', (r) => `${num(r.prompt_tokens)} + ${num(r.completion_tokens)}`], ['₹', (r) => inr(r.cost_inr, 5)],
+      ['Latency', (r) => num(r.latency_ms) + ' ms'], ['Overhead', (r) => num(r.overhead_ms, 1) + ' ms'],
+      ['Notes', (r) => [r.stream ? 'stream' : '', r.shadow_of ? 'shadow' : '', r.variant ? 'A/B ' + r.variant : '', r.prompt_ref, r.session_id].filter(Boolean).map(esc).join(' · ')]], items, true)}</div>`;
+  $('#apply').onclick = () => traces({team: $('#fTeam').value.trim(), session: $('#fSession').value.trim()}).catch(fail);
+  bindRows($('#list'), items, (r) => traceDetail(r.id).catch(fail));
+}
+async function traceDetail(id) {
+  const t = await api('/admin/api/traces/' + encodeURIComponent(id));
+  const attempts = (t.attempts || []).map((a) => `<tr><td>${esc(a.provider)}</td><td>${esc(a.model)}</td><td>${a.ok ? '<span class="ok">ok</span>' : `<span class="bad">${esc(a.status || 'fail')}</span>`}</td><td>${num(a.ms, 1)} ms</td><td>${esc(a.error)}</td></tr>`).join('');
+  const messages = ((t.request || {}).messages || []).map((m) => `<pre><b>${esc(m.role)}</b>${m.tool_calls ? ' → ' + esc(JSON.stringify(m.tool_calls)) : ''}\n${esc(m.content)}</pre>`).join('');
+  dialog.innerHTML = `<div class="row"><h2 style="margin:0">Trace ${esc(t.id)}</h2><span style="flex:1"></span><button class="btn" onclick="dialog.close()">Close</button></div>
+    <p>${statusPill(t.status)} team <b>${esc(t.team)}</b> · route <b>${esc(t.route)}</b> · policy <b>${esc(t.policy)}</b> · asked for <code>${esc(t.requested_model)}</code> · served by <b>${esc(t.provider)}</b> <code>${esc(t.model)}</code></p>
+    <p>${num(t.prompt_tokens)} prompt + ${num(t.completion_tokens)} completion tokens · ${inr(t.cost_inr, 5)} · ${num(t.latency_ms, 1)} ms total · ${t.ttfb_ms != null ? num(t.ttfb_ms, 1) + ' ms to first byte · ' : ''}${num(t.overhead_ms, 1)} ms gateway overhead · cache <b>${esc(t.cache)}</b>${t.fallback ? ' · <span class="warn">fallback</span>' : ''}</p>
+    ${t.error ? `<p class="bad">${esc(t.error)}</p>` : ''}
+    ${Object.keys(t.pii || {}).length ? `<p>PII redacted before the provider: <code>${esc(JSON.stringify(t.pii))}</code></p>` : ''}
+    <h2>Provider attempts</h2><table><tr><th>Provider</th><th>Model</th><th>Result</th><th>Time</th><th>Error</th></tr>${attempts || '<tr><td colspan="5" class="muted">none (cache hit or rejected before routing)</td></tr>'}</table>
+    <h2>Request (as sent to the provider, after redaction)</h2>${messages}
+    ${(t.request || {}).tools?.length ? `<p class="muted">Tools offered: ${esc(t.request.tools.join(', '))}</p>` : ''}
+    <h2>Response</h2><pre>${esc(t.response)}</pre>`;
+  dialog.showModal();
+}
+
+// ---------------------------------------------------------------- teams
+async function teams() {
+  const [items, models] = await Promise.all([api('/admin/api/teams'), api('/admin/api/models')]);
+  const modelOptions = (selected) => '<option value="">none</option>' + models.map((m) => `<option ${m.id === selected ? 'selected' : ''}>${esc(m.id)}</option>`).join('');
+  const policyOptions = (selected) => ['cheapest', 'fastest', 'quality'].map((p) => `<option ${p === selected ? 'selected' : ''}>${p}</option>`).join('');
+  view.innerHTML = `<h2>Teams</h2>
+    <div class="card"><form class="row" id="newTeam"><input class="grow" name="name" placeholder="New team name" required>
+      <input name="budget_inr" type="number" step="any" placeholder="Monthly ₹ budget"><input name="rpm" type="number" placeholder="Key RPM">
+      <select name="default_policy">${policyOptions('cheapest')}</select><button class="btn primary">Create team</button></form></div>
+    ${items.map((t, i) => { const used = t.budget_inr ? Math.min(100, 100 * t.usage.spent_inr / t.budget_inr) : 0; return `
+    <div class="card" data-team="${i}">
+      <div class="row"><b style="font-size:15px">${esc(t.name)}</b><span class="pill">${esc(t.default_policy)}</span><span style="flex:1"></span>
+        <span>${inr(t.usage.spent_inr, 4)} ${t.budget_inr ? 'of ' + inr(t.budget_inr, 2) : '(no budget)'} this month · ${num(t.usage.tokens)} tokens</span></div>
+      ${t.budget_inr ? `<div class="bar"><i style="width:${used}%"></i></div>` : ''}
+      <form class="row edit" style="margin-top:10px">
+        <label>Policy <select name="default_policy">${policyOptions(t.default_policy)}</select></label>
+        <label>₹ budget <input name="budget_inr" type="number" step="any" value="${esc(t.budget_inr ?? '')}" style="width:100px"></label>
+        <label>Token budget <input name="token_budget" type="number" value="${esc(t.token_budget ?? '')}" style="width:110px"></label>
+        <label>Blocked topics <input name="blocked_topics" value="${esc((t.blocked_topics || []).join(', '))}" placeholder="comma separated"></label>
+        <label><input name="cache_enabled" type="checkbox" ${t.cache_enabled ? 'checked' : ''}> Cache</label>
+        <label>Threshold <input name="cache_threshold" type="number" step="0.01" min="0" max="1" value="${esc(t.cache_threshold)}" style="width:70px"></label>
+        <label>TTL s <input name="cache_ttl_s" type="number" value="${esc(t.cache_ttl_s)}" style="width:80px"></label>
+        <label>Shadow model <select name="shadow_model">${modelOptions(t.shadow_model)}</select></label>
+        <label>Shadow rate <input name="shadow_rate" type="number" step="0.05" min="0" max="1" value="${esc(t.shadow_rate)}" style="width:65px"></label>
+        <label>A/B: A <select name="ab_model_a">${modelOptions(t.ab_model_a)}</select></label>
+        <label>B <select name="ab_model_b">${modelOptions(t.ab_model_b)}</select></label>
+        <label>% to B <input name="ab_percent_b" type="number" min="0" max="100" value="${esc(t.ab_percent_b)}" style="width:60px"></label>
+        <button class="btn primary">Save</button></form>
+      <div class="cols" style="margin-top:8px"><div><small class="muted">API keys</small>
+        ${table([['Name', (k) => esc(k.name)], ['Key', (k) => `<code>${esc(k.key_prefix)}…</code>`], ['RPM', (k) => k.rpm ?? '∞'], ['', (k) => k.revoked ? '<span class="bad">revoked</span>' : `<button class="btn revoke" data-id="${esc(k.id)}">Revoke</button>`]], t.keys)}
+        <form class="row addKey"><input name="name" placeholder="key name" class="grow"><input name="rpm" type="number" placeholder="RPM" style="width:80px"><button class="btn">New key</button></form></div>
+      <div><small class="muted">Routes (per-route policy; callers pick one with the <code>X-Tomato-Route</code> header)</small>
+        ${table([['Route', (r) => esc(r.name)], ['Policy', (r) => esc(r.policy)], ['', (r) => `<button class="btn delRoute" data-name="${esc(r.name)}">Remove</button>`]], t.routes)}
+        <form class="row addRoute"><input name="name" placeholder="route name" class="grow"><select name="policy">${policyOptions('cheapest')}</select><button class="btn">Set route</button></form></div></div>
+    </div>`; }).join('')}`;
+  const values = (form) => Object.fromEntries(new FormData(form));
+  const number = (v) => v === '' || v == null ? null : Number(v);
+  $('#newTeam').onsubmit = async (e) => { e.preventDefault(); const v = values(e.target);
+    try { const made = await api('/admin/api/teams', {method: 'POST', body: {name: v.name, budget_inr: number(v.budget_inr), rpm: number(v.rpm), default_policy: v.default_policy}}); showKey(made.api_key); teams(); } catch (err) { fail(err); } };
+  view.querySelectorAll('[data-team]').forEach((card) => { const team = items[+card.dataset.team], base = '/admin/api/teams/' + team.id;
+    card.querySelector('.edit').onsubmit = async (e) => { e.preventDefault(); const v = values(e.target);
+      try { await api(base, {method: 'PATCH', body: {default_policy: v.default_policy, budget_inr: number(v.budget_inr), token_budget: number(v.token_budget),
+        blocked_topics: v.blocked_topics.split(',').map((s) => s.trim()).filter(Boolean), cache_enabled: !!v.cache_enabled, cache_threshold: Number(v.cache_threshold), cache_ttl_s: Number(v.cache_ttl_s),
+        shadow_model: v.shadow_model, shadow_rate: Number(v.shadow_rate), ab_model_a: v.ab_model_a, ab_model_b: v.ab_model_b, ab_percent_b: Number(v.ab_percent_b)}}); teams(); } catch (err) { fail(err); } };
+    card.querySelector('.addKey').onsubmit = async (e) => { e.preventDefault(); const v = values(e.target);
+      try { const made = await api(base + '/keys', {method: 'POST', body: {name: v.name, rpm: number(v.rpm)}}); showKey(made.api_key); teams(); } catch (err) { fail(err); } };
+    card.querySelector('.addRoute').onsubmit = async (e) => { e.preventDefault(); try { await api(base + '/routes', {method: 'PUT', body: values(e.target)}); teams(); } catch (err) { fail(err); } };
+    card.querySelectorAll('.revoke').forEach((b) => b.onclick = async () => { if (confirm('Revoke this key?')) { await api('/admin/api/keys/' + b.dataset.id, {method: 'DELETE'}).catch(fail); teams(); } });
+    card.querySelectorAll('.delRoute').forEach((b) => b.onclick = async () => { await api(base + '/routes/' + encodeURIComponent(b.dataset.name), {method: 'DELETE'}).catch(fail); teams(); }); });
+}
+function showKey(key) {
+  dialog.innerHTML = `<h2>New API key</h2><p>Copy it now. Only its hash is stored, so it cannot be shown again.</p><pre>${esc(key)}</pre>
+    <pre>curl ${esc(location.origin)}/v1/chat/completions \\\n  -H "Authorization: Bearer ${esc(key)}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"auto","messages":[{"role":"user","content":"Hello"}]}'</pre>
+    <button class="btn primary" onclick="dialog.close()">Done</button>`;
+  dialog.showModal();
+}
+
+// -------------------------------------------------------------- prompts
+async function prompts() {
+  const items = await api('/admin/api/prompts');
+  view.innerHTML = `<h2>Prompt registry</h2>
+    <p class="muted">Apps send <code>"prompt": {"name": "…", "variables": {…}}</code> and get the live version. Promote changes what is live within seconds, with no deploy.</p>
+    ${items.map((p) => `<div class="card"><div class="row"><b style="font-size:15px">${esc(p.name)}</b><span class="pill ok">live: v${esc(p.live_version)}</span></div>
+      ${p.versions.map((v) => `<div class="row"><b>v${v.version}</b><span class="muted">${esc(v.note)}</span><span style="flex:1"></span>
+        ${v.version === p.live_version ? '<span class="pill ok">live</span>' : `<button class="btn promote" data-name="${esc(p.name)}" data-v="${v.version}">Promote v${v.version}</button>`}</div><pre>${esc(v.template)}</pre>`).join('')}
+      <form class="newVersion" data-name="${esc(p.name)}"><textarea name="template" placeholder="New version. Use {{variable}} placeholders." required></textarea>
+        <div class="row"><input name="note" placeholder="What changed?" class="grow"><button class="btn">Save as new version</button></div></form></div>`).join('')}
+    <div class="card"><h2>New prompt</h2><form id="newPrompt"><div class="row"><input name="name" placeholder="prompt-name" required></div>
+      <textarea name="template" placeholder="Template with {{variable}} placeholders" required></textarea><div class="row"><button class="btn primary">Create</button></div></form></div>`;
+  const save = async (name, form) => { const v = Object.fromEntries(new FormData(form)); try { await api('/admin/api/prompts', {method: 'POST', body: {name, template: v.template, note: v.note}}); prompts(); } catch (err) { fail(err); } };
+  view.querySelectorAll('.newVersion').forEach((f) => f.onsubmit = (e) => { e.preventDefault(); save(f.dataset.name, f); });
+  $('#newPrompt').onsubmit = (e) => { e.preventDefault(); save(new FormData(e.target).get('name'), e.target); };
+  view.querySelectorAll('.promote').forEach((b) => b.onclick = async () => { try { await api(`/admin/api/prompts/${encodeURIComponent(b.dataset.name)}/promote`, {method: 'POST', body: {version: +b.dataset.v}}); prompts(); } catch (err) { fail(err); } });
+}
+
+// ---------------------------------------------------------------- evals
+async function evals(openId) {
+  const [runs, datasets, promptList, models] = await Promise.all([api('/admin/api/evals'), api('/admin/api/datasets'), api('/admin/api/prompts'), api('/admin/api/models')]);
+  view.innerHTML = `<h2>Evals</h2>
+    <p class="muted">A run sends every dataset item through every (prompt version × model) pair, through the gateway, and scores the answers.</p>
+    <div class="card"><form class="row" id="newRun">
+      <label>Dataset <select name="dataset">${datasets.map((d) => `<option value="${esc(d.name)}">${esc(d.name)} (${d.items})</option>`).join('')}</select></label>
+      <label>Prompt <select name="prompt">${promptList.map((p) => `<option>${esc(p.name)}</option>`).join('')}</select></label>
+      <label>Versions <input name="versions" value="1,2" style="width:70px"></label>
+      <label>Models <select name="models" multiple size="${Math.min(6, models.length)}">${models.map((m) => `<option>${esc(m.id)}</option>`).join('')}</select></label>
+      <label>Scorer <select name="scorer"><option>contains</option><option>exact</option></select></label>
+      <button class="btn primary">Queue run</button></form></div>
+    <details class="card"><summary>Add an eval dataset</summary>
+      <form id="newDataset"><div class="row"><input name="name" placeholder="dataset-name" required></div>
+        <textarea name="items" placeholder="One item per line:  the user message => EXPECTED ANSWER" required></textarea>
+        <div class="row"><button class="btn">Save dataset</button><span class="muted">Adding to an existing name appends items.</span></div></form></details>
+    <div class="card" id="runs">${table([['Queued', (r) => esc(new Date(r.created_at).toLocaleString())], ['Prompt', (r) => esc(r.prompt)], ['Dataset', (r) => esc(r.dataset)], ['Versions', (r) => esc(r.versions.join(', '))], ['Models', (r) => esc(r.models.join(', '))],
+      ['Status', (r) => `<span class="pill ${r.status === 'done' ? 'ok' : r.status === 'failed' ? 'bad' : 'warn'}">${esc(r.status)}</span>`]], runs, true)}</div><div id="report"></div>`;
+  $('#newRun').onsubmit = async (e) => { e.preventDefault(); const f = new FormData(e.target);
+    try { const run = await api('/admin/api/evals', {method: 'POST', body: {dataset: f.get('dataset'), prompt: f.get('prompt'), versions: f.get('versions').split(',').map(Number).filter(Boolean), models: f.getAll('models'), scorer: f.get('scorer')}}); evals(run.id); } catch (err) { fail(err); } };
+  $('#newDataset').onsubmit = async (e) => { e.preventDefault(); const f = new FormData(e.target);
+    const items = f.get('items').split('\n').map((line) => line.split('=>')).filter((p) => p.length === 2 && p[0].trim() && p[1].trim()).map((p) => ({input: p[0].trim(), expected: p[1].trim()}));
+    if (!items.length) return alert('Write each line as:  message => EXPECTED');
+    try { await api('/admin/api/datasets', {method: 'POST', body: {name: f.get('name').trim(), items}}); evals(); } catch (err) { fail(err); } };
+  bindRows($('#runs'), runs, (r) => report(r.id));
+  if (openId) report(openId);
+}
+async function report(id) {
+  const r = await api('/admin/api/evals/' + id).catch(fail); if (!r) return;
+  const best = Math.max(0, ...r.summary.map((s) => +s.accuracy_pct));
+  $('#report').innerHTML = `<div class="card"><div class="row"><h2 style="margin:0">Run report</h2><span class="pill">${esc(r.status)}</span>${r.error ? `<span class="bad">${esc(r.error)}</span>` : ''}</div>
+    ${table([['Prompt version', (s) => 'v' + s.version], ['Model', (s) => esc(s.model)], ['Accuracy', (s) => `<b class="${+s.accuracy_pct === best ? 'ok' : ''}">${num(s.accuracy_pct, 1)}%</b> <small class="muted">(${s.correct}/${s.total})</small>`],
+      ['Avg latency', (s) => num(s.avg_latency_ms) + ' ms'], ['p95 latency', (s) => num(s.p95_latency_ms) + ' ms'], ['Cost', (s) => inr(s.cost_inr, 5)], ['Errors', (s) => num(s.errors)]], r.summary)}
+    <details style="margin-top:10px"><summary>Every answer</summary>${table([['Input', (d) => esc(d.input)], ['Expected', (d) => esc(d.expected)], ['Version', (d) => 'v' + d.version], ['Model', (d) => esc(d.model)],
+      ['Output', (d) => d.error ? `<span class="bad">${esc(d.error)}</span>` : esc(d.output)], ['', (d) => d.correct ? '<span class="ok">✓</span>' : '<span class="bad">✗</span>']], r.details)}</details></div>`;
+  if (r.status === 'queued' || r.status === 'running') setTimeout(() => { if (current === 'evals' && $('#report')) report(id); }, 2000);
+}
+
+// ---------------------------------------------------------------- agent
+let session = null, transcript = [];
+async function agent() {
+  const orders = await api('/admin/api/orders');
+  view.innerHTML = `<h2>Refund agent</h2>
+    <p class="muted">The reference app. It talks to models only through the gateway, with the stock OpenAI SDK. Try: <i>"My order ORD-1004 was cancelled, I want my money back. My number is 9090909090."</i></p>
+    <div class="cols"><div class="card"><div class="chat" id="chat"></div>
+      <form class="row" id="say"><input class="grow" id="text" placeholder="Message the refund agent" autocomplete="off"><button class="btn primary">Send</button><button class="btn" type="button" id="reset">New chat</button></form>
+      <p id="sessionLink"></p></div>
+    <div class="card"><h2>Mock orders database</h2>${table([['Order', (o) => esc(o.id)], ['Customer', (o) => esc(o.customer_name)], ['Items', (o) => esc(o.items)], ['₹', (o) => num(o.amount_inr)], ['Status', (o) => esc(o.status)],
+      ['Logged issue', (o) => esc(o.issue || '–') + (o.delivered_late_min > 0 ? ` <small class="muted">(${o.delivered_late_min} min late)</small>` : '')],
+      ['Refund', (o) => o.refund_status ? `<span class="ok">${esc(o.refund_status)} ${o.refunded_inr > 0 ? inr(o.refunded_inr, 0) : ''}</span>` : '–']], orders)}</div></div>`;
+  const draw = () => { $('#chat').innerHTML = transcript.map((m) => `<div class="msg ${m.kind}">${esc(m.text)}</div>`).join(''); $('#chat').scrollTop = 1e9;
+    $('#sessionLink').innerHTML = session ? `<a href="#" id="seeTraces">See this conversation's traces (${esc(session)})</a>` : '';
+    if (session) $('#seeTraces').onclick = (e) => { e.preventDefault(); current = 'traces'; nav(); traces({session}).catch(fail); }; };
+  draw();
+  $('#reset').onclick = () => { session = null; transcript = []; draw(); };
+  $('#say').onsubmit = async (e) => { e.preventDefault(); const text = $('#text').value.trim(); if (!text) return; $('#text').value = '';
+    transcript.push({kind: 'user', text}); transcript.push({kind: 'tool', text: 'thinking…'}); draw();
+    try { const r = await api('/agent/chat', {method: 'POST', body: {message: text, session_id: session}}); session = r.session_id; transcript.pop();
+      r.steps.forEach((s) => transcript.push({kind: 'tool', text: `${s.tool}(${s.arguments})\n→ ${JSON.stringify(s.result)}`})); transcript.push({kind: 'bot', text: r.reply}); }
+    catch (err) { transcript.pop(); transcript.push({kind: 'tool', text: 'Error: ' + err.message}); }
+    draw(); };
+}
+
+// ---------------------------------------------------------- experiments
+async function experiments() {
+  const [shadow, ab] = await Promise.all([api('/admin/api/shadow'), api('/admin/api/ab')]);
+  view.innerHTML = `<h2>Shadow traffic</h2>
+    <p class="muted">A copy of real requests goes to a candidate model after the caller has its answer. Set a shadow model and rate on a team to start.</p>
+    <div class="card">${table([['Live model', (s) => esc(s.live_model)], ['Shadow model', (s) => esc(s.shadow_model)], ['Pairs', (s) => num(s.pairs)], ['Shadow errors', (s) => num(s.shadow_errors)],
+      ['Avg latency', (s) => `${num(s.live_avg_ms)} → <b>${num(s.shadow_avg_ms)}</b> ms`], ['Cost', (s) => `${inr(s.live_cost_inr, 5)} → <b>${inr(s.shadow_cost_inr, 5)}</b>`], ['Answer similarity', (s) => num(s.avg_similarity * 100, 1) + '%']], shadow.summary)}
+      <details><summary>Latest pairs</summary>${table([['Live answer', (p) => `<small class="muted">${esc(p.live_model)}</small><br>${esc((p.live_response || '').slice(0, 300))}`], ['Shadow answer', (p) => `<small class="muted">${esc(p.shadow_model)}</small><br>${esc((p.shadow_response || '').slice(0, 300))}`], ['Similarity', (p) => num(p.similarity * 100, 0) + '%']], shadow.samples)}</details></div>
+    <h2>A/B routing</h2><p class="muted">Requests for <code>"auto"</code> are split between two models, sticky per session or key. Online metrics per arm, last 24 h. Apps report user feedback with <code>POST /v1/feedback</code>.</p>
+    <div class="card">${table([['Team', (r) => esc(r.team)], ['Arm', (r) => `<b>${esc(r.variant)}</b>`], ['Model', (r) => esc(r.model)], ['Requests', (r) => num(r.requests)], ['Error rate', (r) => num(r.error_pct, 1) + '%'],
+      ['p50', (r) => num(r.p50_ms) + ' ms'], ['p95', (r) => num(r.p95_ms) + ' ms'], ['Avg cost', (r) => inr(r.avg_cost_inr, 5)], ['Avg output tokens', (r) => num(r.avg_output_tokens)], ['User feedback', (r) => r.votes ? `${num(r.liked_pct, 0)}% liked <small class="muted">(${r.votes} votes)</small>` : '<span class="muted">no votes</span>']], ab)}</div>`;
+}
+
+// ------------------------------------------------------------------ nav
+const pages = {dashboard: ['Dashboard', dashboard], traces: ['Traces', traces], teams: ['Teams', teams], prompts: ['Prompts', prompts], evals: ['Evals', evals], agent: ['Refund agent', agent], experiments: ['Experiments', experiments]};
+let current = location.hash.slice(1) in pages ? location.hash.slice(1) : 'dashboard';
+function nav() { $('#nav').innerHTML = Object.entries(pages).map(([id, p]) => `<button data-id="${id}" class="${id === current ? 'on' : ''}">${p[0]}</button>`).join('');
+  $('#nav').querySelectorAll('button').forEach((b) => b.onclick = () => go(b.dataset.id)); }
+function go(id) { current = id; location.hash = id; nav(); if (!token) return login(); view.innerHTML = '<p class="muted">Loading…</p>'; pages[id][1]().catch(fail); }
+go(current);
+</script>
+</body>
+</html>

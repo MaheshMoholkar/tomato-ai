@@ -2,7 +2,7 @@
 
 Tomato AI Platform is five small services around two stores. One of them, the gateway, is on the path of every LLM request. The others exist so the gateway never has to wait for them.
 
-> **This is the design the code is being built to.** So far the gateway authenticates, enforces rate limits and budgets, redacts PII, applies blocked topics, routes by policy, calls providers with retry, fallback and a circuit breaker, validates structured output and records usage: every step of the hot path below. The control plane has its admin API for prompts, datasets, evals and the dashboard, and the eval runner, the trace worker and the reference agent are built; the admin UI is not. The README's feature status has the detail. Sections are corrected as each part lands, and measured numbers are added only once the code that produces them is in the repository.
+> **This is the design the code is being built to.** So far the gateway authenticates, enforces rate limits and budgets, redacts PII, applies blocked topics, routes by policy, calls providers with retry, fallback and a circuit breaker, validates structured output and records usage: every step of the hot path below. The control plane has its admin API for prompts, datasets, evals and the dashboard, and the eval runner, the trace worker, the reference agent and the admin UI are built. Nothing is deployed yet. The README's feature status has the detail. Sections are corrected as each part lands, and measured numbers are added only once the code that produces them is in the repository.
 
 ## Diagram
 
@@ -11,7 +11,7 @@ flowchart LR
     subgraph callers [Callers]
         app[Product team apps<br/>OpenAI SDK]
         agent[Refund agent<br/>reference app]
-        admin[Admin in a browser]
+        admin[Admin in a browser<br/>or an MCP client]
     end
 
     subgraph dp [Data plane · hot path]
@@ -19,7 +19,7 @@ flowchart LR
     end
 
     subgraph cp [Control plane · off the hot path]
-        control[Control plane<br/>admin API · UI]
+        control[Control plane<br/>admin API · UI · MCP]
         tracer[Trace worker]
         evals[Eval runner]
     end
@@ -31,7 +31,9 @@ flowchart LR
 
     app -->|/v1/chat/completions| gw
     agent -->|/v1/chat/completions| gw
-    admin --> control
+    admin -->|/admin, /mcp, /agent| gw
+    gw -. forwards non-LLM paths .-> control
+    gw -. forwards /agent .-> agent
     gw --> p1
     gw --> p2
     gw <--> redis
@@ -44,6 +46,8 @@ flowchart LR
     evals -->|claim jobs, store results| pg
     evals -->|eval requests| gw
 ```
+
+The gateway is the only public service. Paths it does not own (`/admin`, `/agent`, `/mcp`) are forwarded to the service that does ([edge.py](tomato/gateway/edge.py)), so the whole platform has one URL.
 
 ## The hot path
 
@@ -143,6 +147,8 @@ Each row is a decision that could reasonably have gone the other way.
 | PII patterns | Favour recall: normalise digits and strip invisible characters before matching, with an exception for labelled identifiers | Some false positives on long numbers | A missed phone number is a leak; an over-redacted number is an inconvenience |
 | Blocked-topic tiers | Topic named → block; else model judge; word list only when the judge is unreachable | Instant decisions for implied topics | A word list blocks innocent sentences; the judge reads meaning. The list keeps common policies enforced through a judge outage |
 | Blank answers | A reply with no text and no tool call is retried once on another provider, without marking the first as unhealthy | One extra call in a rare case | An empty 200 is useless to the caller but is not an outage |
+| One public URL | Gateway forwards `/admin`, `/agent`, `/mcp` | The gateway process handles a little non-LLM traffic | One link to deploy and share |
+| Admin UI | One static HTML page calling the admin API | A component framework and a build step | Nothing to build or deploy separately; every screen is backed by an API a script can call too |
 | Health endpoints | `/healthz` for liveness, `/readyz` for both stores | One endpoint | A restart does not fix a database outage, so the orchestrator must tell "process dead" from "dependency down" |
 
 ## Failure behaviour
