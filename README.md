@@ -4,7 +4,7 @@ An internal LLM gateway for a company where many product teams call several LLM 
 
 > **Live: https://gateway-production-2b69fe62.up.railway.app**
 >
-> **Status, 26 Dec 2026.** Every mandatory requirement (M1 to M8), the three good-to-haves and the three bonus items are built and pass 154 automated tests on mock providers. On the live deployment, with two real providers (Anthropic direct, and OpenRouter serving OpenAI's GPT models and embeddings): 86 black-box checks of M1 to M5 all pass, an eval run compared two prompt versions on two models, the refund agent completed a three-tool refund, and its traces, the dashboard and the MCP server returned the data. Shadow traffic and A/B routing have run only on mocks. [Feature status](#feature-status) says, per item, exactly what was run. The design is in [ARCHITECTURE.md](ARCHITECTURE.md).
+> **Status, 26 Dec 2026.** Every mandatory requirement (M1 to M8), the three good-to-haves and the three bonus items are built and pass 155 automated tests on mock providers. On the live deployment, with two real providers (Anthropic direct, and OpenRouter serving OpenAI's GPT models and embeddings): 86 black-box checks of M1 to M5 all pass, an eval run compared two prompt versions on two models, the refund agent completed a three-tool refund, and its traces, the dashboard and the MCP server returned the data. Shadow traffic and A/B routing have run only on mocks. [Feature status](#feature-status) says, per item, exactly what was run. The design is in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## The problem
 
@@ -414,7 +414,7 @@ I designed the architecture, made the technical decisions and verified every com
 | Area | How I used it |
 | --- | --- |
 | Implementation | I described the module contracts (provider adapters, routing loop, resilience, limits, guardrails, cache, registry, workers, agent, admin UI) and had Claude Code generate the code, which I reviewed and iterated on |
-| Tests | I specified what each test should cover and had Claude Code write them — 154 tests including SDK-contract checks, end-to-end eval/trace/agent runs |
+| Tests | I specified what each test should cover and had Claude Code write them — 155 tests including SDK-contract checks, end-to-end eval/trace/agent runs |
 | Documentation | I outlined the structure and had Claude Code draft README and ARCHITECTURE.md; I edited the trade-off reasoning and corrected the hot-path description |
 | Verification | I had Claude Code run the test suite, load test and black-box grader, then reviewed the results myself |
 | Deployment | I chose Railway as the host and configured the services; Claude Code ran the CLI commands and helped diagnose the first failed health check |
