@@ -5,9 +5,10 @@ import json
 from tomato import auth, db, kv
 from tomato.catalog import MODELS
 from tomato.config import settings
-from tomato.gateway import background, chat, limits
+from tomato.gateway import chat, limits, tracing
 from tomato.gateway.breaker import breaker_for
 from tomato.gateway.providers import PROVIDERS
+from tomato.workers import trace_worker
 
 from conftest import ask
 
@@ -325,7 +326,7 @@ async def test_accounting_matches_the_providers_token_counts(client, team):
         total_cost += model.cost_inr(usage["prompt_tokens"], usage["completion_tokens"])
         if not stream:
             assert float(reply.headers["x-tomato-cost-inr"]) == round(total_cost, 6) == reply.json()["x_tomato"]["cost_inr"]
-    await background.drain()
+    await tracing.drain()
     usage = (await client.get("/v1/usage", headers=headers)).json()
     assert usage["tokens"] == total_tokens and abs(usage["spent_inr"] - total_cost) < 1e-9
     assert usage["requests"] == 2 and usage["budget_inr"] == 5
@@ -355,7 +356,7 @@ async def test_cache_hits_repeat_but_never_crosses_teams(client, team):
     mine, theirs = await team(), await team()
     question = ask("What are the store opening hours on Sunday?")
     assert (await client.post(URL, json=question, headers=mine)).headers["x-tomato-cache"] == "miss"
-    await background.drain()   # the cache write happens after the response
+    await tracing.drain()   # the cache write happens after the response
     hit = await client.post(URL, json=question, headers=mine)
     assert hit.headers["x-tomato-cache"] == "hit" and hit.json()["usage"]["total_tokens"] == 0
     assert (await client.post(URL, json=question, headers=theirs)).headers["x-tomato-cache"] == "miss"
@@ -366,7 +367,7 @@ async def test_cache_semantic_hit_and_no_wrong_answer(client, team):
     await db.pool().execute(   # the offline test embedder measures word overlap, so use a lower bar
         "UPDATE teams SET cache_threshold = 0.6 WHERE id = (SELECT team_id FROM api_keys ORDER BY created_at DESC LIMIT 1)")
     first = await client.post(URL, json=ask("what is the refund status for order 1234 please"), headers=headers)
-    await background.drain()
+    await tracing.drain()
     similar = await client.post(URL, json=ask("what is the refund status for order 1234 please tell me"), headers=headers)
     assert similar.headers["x-tomato-cache"] == "hit" and float(similar.headers["x-tomato-cache-similarity"]) < 1
     assert similar.json()["choices"][0]["message"]["content"] == first.json()["choices"][0]["message"]["content"]
@@ -378,7 +379,7 @@ async def test_cache_respects_system_prompt_and_bypass_header(client, team):
     headers = await team()
     base = ask("Summarise our returns policy")
     await client.post(URL, json=base, headers=headers)
-    await background.drain()
+    await tracing.drain()
     with_system = {**base, "messages": [{"role": "system", "content": "Answer in Hindi"}] + base["messages"]}
     assert (await client.post(URL, json=with_system, headers=headers)).headers["x-tomato-cache"] == "miss"
     assert (await client.post(URL, json=base, headers={**headers, "X-Tomato-Cache": "off"})).headers["x-tomato-cache"] == "bypass"
@@ -393,13 +394,14 @@ async def test_an_immediate_repeat_is_a_cache_hit(client, team):
     again = await client.post(URL, json=ask("and the same for a stream"), headers=headers)
     assert (first.headers["x-tomato-cache"], second.headers["x-tomato-cache"]) == ("miss", "hit")
     assert stream.status_code == 200 and again.headers["x-tomato-cache"] == "hit"
+    assert "gateway;dur=" in second.headers["server-timing"]
 
 
 async def test_cached_and_buffered_answers_replay_in_several_chunks(client, team):
     headers = await team()
     question = ask("please stream this cached answer back to me in pieces")
     await client.post(URL, json=question, headers=headers)
-    await background.drain()
+    await tracing.drain()
     replay = await client.post(URL, json={**question, "stream": True}, headers=headers)
     assert replay.headers["x-cache"] == "HIT"
     deltas = [json.loads(e)["choices"][0]["delta"].get("content") for e in sse_events(replay.text)[:-1]]
@@ -414,7 +416,7 @@ async def test_uncertain_cache_matches_need_a_model_to_confirm(client, team, mon
     await db.pool().execute(
         "UPDATE teams SET cache_threshold = 0.5 WHERE id = (SELECT team_id FROM api_keys ORDER BY created_at DESC LIMIT 1)")
     await client.post(URL, json=ask("how do i change the delivery address for my order"), headers=headers)
-    await background.drain()
+    await tracing.drain()
     base = "how do i change the delivery address for my order"
 
     def judge(answer):
@@ -423,7 +425,7 @@ async def test_uncertain_cache_matches_need_a_model_to_confirm(client, team, mon
         return lambda ctx, chaos: ask_model
 
     async def kind(text):
-        await background.drain()
+        await tracing.drain()
         return (await client.post(URL, json=ask(text), headers=headers)).headers["x-tomato-cache-kind"]
 
     monkeypatch.setattr(chat, "_small_model", lambda ctx, chaos: None)     # no model available: fail safe
@@ -439,14 +441,14 @@ async def test_requests_carrying_personal_data_are_never_cached(client, team):
     headers = await team()
     for _ in range(2):
         reply = await client.post(URL, json=ask("my number is 9876543210, what are your hours?"), headers=headers)
-        await background.drain()
+        await tracing.drain()
         assert reply.headers["x-tomato-cache"] == "bypass"
 
 
 async def test_standard_cache_control_header_opts_out(client, team):
     headers = await team()
     await client.post(URL, json=ask("standard opt out"), headers=headers)
-    await background.drain()
+    await tracing.drain()
     assert (await client.post(URL, json=ask("standard opt out"), headers={**headers, "Cache-Control": "no-cache"})).headers["x-tomato-cache"] == "bypass"
     assert (await client.post(URL, json=ask("standard opt out"), headers=headers)).headers["x-tomato-cache"] == "hit"
 
@@ -455,7 +457,7 @@ async def test_usage_endpoint_reports_spend_and_hit_rate(client, team):
     headers = await team(budget_inr=5)
     for _ in range(2):
         await client.post(URL, json=ask("count me twice"), headers=headers)
-        await background.drain()
+        await tracing.drain()
     usage = (await client.get("/v1/usage", headers=headers)).json()
     assert usage["requests"] == 2 and usage["budget_inr"] == 5 and usage["spent_inr"] > 0 and usage["tokens"] > 0
     assert usage["cache"] == {"lookups": 2, "hits": 1, "hit_rate": 0.5}
@@ -465,7 +467,7 @@ async def test_holds_are_released_by_cache_hits_and_rejections(client, team):
     headers = await team(budget_inr=5, blocked_topics=["gambling"])
     team_id = await db.pool().fetchval("SELECT team_id FROM api_keys ORDER BY created_at DESC LIMIT 1")
     await client.post(URL, json=ask("held then billed"), headers=headers)             # normal: record() drops it
-    await background.drain()
+    await tracing.drain()
     await client.post(URL, json=ask("held then billed"), headers=headers)             # cache hit
     await client.post(URL, json=ask("gambling tips"), headers=headers)                # rejected by policy
     await client.post(URL, json=ask("streamed", stream=True), headers=headers)        # live stream
@@ -475,13 +477,13 @@ async def test_holds_are_released_by_cache_hits_and_rejections(client, team):
 async def test_a_cache_hit_costs_nothing_and_calls_no_provider(client, team):
     headers = await team(budget_inr=5)
     first = await client.post(URL, json=ask("what are your opening hours"), headers=headers)
-    await background.drain()
+    await tracing.drain()
     calls = PROVIDERS["mock-a"].calls
     again = await client.post(URL, json=ask("what are your opening hours"), headers=headers)
     assert again.headers["x-tomato-cache-kind"] == "hit-exact" and PROVIDERS["mock-a"].calls == calls
     assert again.json()["usage"] == {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
     assert again.json()["choices"] == first.json()["choices"] and again.json()["id"] != first.json()["id"]
-    await background.drain()
+    await tracing.drain()
     assert (await client.get("/v1/usage", headers=headers)).json()["tokens"] == first.json()["usage"]["total_tokens"]
 
 
@@ -491,7 +493,7 @@ async def test_threshold_and_ttl_are_per_team_settings(client, team):
     await db.pool().execute("UPDATE teams SET cache_threshold = 0.999, cache_ttl_s = 1 WHERE id = $1::uuid", context.team_id)
     auth.forget_cache()
     await client.post(URL, json=ask("how do I track my food order today"), headers=headers)
-    await background.drain()
+    await tracing.drain()
     near = await client.post(URL, json=ask("how do I track my food order today please"), headers=headers)
     assert near.headers["x-tomato-cache"] == "miss"            # similar, but under this team's strict threshold
     assert float(near.headers["x-tomato-cache-similarity"]) < 0.999
@@ -630,6 +632,89 @@ async def test_schema_checked_streams_are_buffered_then_replayed(client, team):
     text = "".join(c["choices"][0]["delta"].get("content") or "" for c in chunks if c["choices"])
     assert events[-1] == "[DONE]" and json.loads(text)["decision"] == "APPROVE"
     assert reply.headers["x-tomato-schema-repaired"] == "true" and chunks[-1]["usage"]["total_tokens"] > 0
+
+
+# ------------------------------------------------------ M7 observability
+async def store_traces():
+    """Run the pipeline to its end: gateway -> queue -> trace store."""
+    await tracing.drain()
+    await trace_worker.ensure_group()
+    while await trace_worker.process_batch("test", block_ms=50):
+        pass
+
+
+async def test_every_request_becomes_a_trace_via_the_queue(client, team):
+    headers = await team()
+    reply = await client.post(URL, json=ask("trace me, my phone is 9876543210"),
+                              headers={**headers, "X-Tomato-Route": "checkout", "X-Tomato-Chaos": "fail-provider=mock-a"})
+    await tracing.drain()                       # gateway -> queue
+    await trace_worker.ensure_group()
+    while await trace_worker.process_batch("test", block_ms=50):   # queue -> trace store
+        pass
+    trace = await db.pool().fetchrow("SELECT * FROM traces WHERE id = $1", reply.json()["id"])
+    assert trace["route"] == "checkout" and trace["provider"] == "mock-b" and trace["fallback"] is True
+    assert trace["prompt_tokens"] == reply.json()["usage"]["prompt_tokens"] and trace["cost_inr"] > 0
+    assert [a["provider"] for a in trace["attempts"]][-1] == "mock-b"
+    assert "9876543210" not in json.dumps(trace["request"]) and "9876543210" not in trace["response"]
+    assert trace["pii"] == {"PHONE": 1}
+
+
+async def test_rejected_requests_are_traced_too(client, team):
+    reply = await client.post(URL, json=ask("gambling tips?"), headers=await team(blocked_topics=["gambling"]))
+    await tracing.drain()
+    while await trace_worker.process_batch("test", block_ms=50):
+        pass
+    trace = await db.pool().fetchrow("SELECT status, error FROM traces WHERE id = $1", reply.headers["x-tomato-trace-id"])
+    assert trace["status"] == 400 and "blocked_topic" in trace["error"]
+
+
+async def test_a_crashed_workers_traces_are_recovered_by_another_worker(client, team):
+    await trace_worker.ensure_group()
+    while await trace_worker.process_batch("drain", block_ms=50):
+        pass
+    reply = await client.post(URL, json=ask("this trace must survive a worker crash"), headers=await team())
+    await tracing.drain()
+    # Worker A reads the message and "crashes": it never stores or acknowledges it.
+    taken = await kv.client().xreadgroup(trace_worker.GROUP, "worker-a", {kv.k(kv.TRACE_STREAM): ">"}, count=10)
+    assert taken and await db.pool().fetchval("SELECT count(*) FROM traces WHERE id = $1", reply.json()["id"]) == 0
+    assert await trace_worker.process_batch("worker-b", block_ms=50) == 0        # nothing NEW for B...
+    assert await trace_worker.reclaim_stale("worker-b", min_idle_ms=0) >= 1      # ...but B takes over A's
+    assert await db.pool().fetchval("SELECT count(*) FROM traces WHERE id = $1", reply.json()["id"]) == 1
+    assert await trace_worker.reclaim_stale("worker-b", min_idle_ms=0) == 0      # and it is acknowledged now
+
+
+async def test_streams_and_cache_hits_are_traced_with_their_timings(client, team):
+    headers = await team()
+    stream = await client.post(URL, json=ask("trace this stream", stream=True), headers=headers)
+    await client.post(URL, json=ask("asked twice"), headers=headers)
+    hit = await client.post(URL, json=ask("asked twice"), headers=headers)
+    await store_traces()
+    streamed = await db.pool().fetchrow("SELECT * FROM traces WHERE id = $1", stream.headers["x-tomato-trace-id"])
+    assert streamed["stream"] is True and streamed["ttfb_ms"] is not None and streamed["completion_tokens"] > 0
+    assert 0 <= streamed["overhead_ms"] <= streamed["latency_ms"]
+    cached = await db.pool().fetchrow("SELECT * FROM traces WHERE id = $1", hit.json()["id"])
+    assert cached["cache"] == "hit-exact" and cached["provider"] == "cache" and cached["cost_inr"] == 0
+
+
+async def test_a_redelivered_trace_is_stored_once(client, team):
+    reply = await client.post(URL, json=ask("store me exactly once"), headers=await team())
+    await store_traces()
+    row = await db.pool().fetchrow("SELECT * FROM traces WHERE id = $1", reply.json()["id"])
+    duplicate = {"id": row["id"], "ts": 0, "status": 500, "team_id": str(row["team_id"])}
+    await kv.client().xadd(kv.k(kv.TRACE_STREAM), {"trace": json.dumps(duplicate)})
+    await kv.client().xadd(kv.k(kv.TRACE_STREAM), {"trace": "{not json"})          # malformed: dropped, not retried forever
+    await store_traces()
+    assert await db.pool().fetchval("SELECT status FROM traces WHERE id = $1", row["id"]) == 200
+    assert await trace_worker.reclaim_stale("test", min_idle_ms=0) == 0
+
+
+async def test_tracing_never_fails_or_blocks_a_request(client, team, monkeypatch):
+    async def broken(*args, **kwargs):
+        raise ConnectionError("queue is down")
+    monkeypatch.setattr(kv.client(), "xadd", broken)
+    reply = await client.post(URL, json=ask("the queue is down"), headers=await team())
+    await tracing.drain()
+    assert reply.status_code == 200
 
 
 # ------------------------------------------------------ keys and teams

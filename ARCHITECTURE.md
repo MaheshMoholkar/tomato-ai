@@ -2,7 +2,7 @@
 
 Tomato AI Platform is five small services around two stores. One of them, the gateway, is on the path of every LLM request. The others exist so the gateway never has to wait for them.
 
-> **This is the design the code is being built to.** So far the gateway authenticates, enforces rate limits and budgets, redacts PII, applies blocked topics, routes by policy, calls providers with retry, fallback and a circuit breaker, validates structured output and records usage: every step of the hot path below except the trace in step 11. The control plane has its admin API for prompts, datasets and evals, and the eval runner is built; the trace worker, the dashboard and the reference agent are not. The README's feature status has the detail. Sections are corrected as each part lands, and measured numbers are added only once the code that produces them is in the repository.
+> **This is the design the code is being built to.** So far the gateway authenticates, enforces rate limits and budgets, redacts PII, applies blocked topics, routes by policy, calls providers with retry, fallback and a circuit breaker, validates structured output and records usage: every step of the hot path below. The control plane has its admin API for prompts, datasets, evals and the dashboard, and the eval runner and trace worker are built; the admin UI and the reference agent are not. The README's feature status has the detail. Sections are corrected as each part lands, and measured numbers are added only once the code that produces them is in the repository.
 
 ## Diagram
 
@@ -70,7 +70,7 @@ For streams, the HTTP response is not started until a provider has produced its 
 
 ## Data model
 
-The definitions live in [schema.sql](tomato/schema.sql). Every table below exists today except `traces`, `orders` and `refunds`.
+The definitions live in [schema.sql](tomato/schema.sql). Every table below exists today except `orders` and `refunds`.
 
 | Table | Purpose | Key points |
 | --- | --- | --- |

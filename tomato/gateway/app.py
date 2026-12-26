@@ -12,7 +12,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from tomato import db, kv
 from tomato.catalog import MODELS
 from tomato.config import settings
-from tomato.gateway import background, chat, hooks, router as routing
+from tomato.gateway import chat, hooks, router as routing, tracing
 from tomato.gateway.breaker import breaker_for
 from tomato.gateway.errors import GatewayError, envelope, gateway_error_handler
 from tomato.gateway.providers import PROVIDERS, load_providers
@@ -25,7 +25,7 @@ async def lifespan(app: FastAPI):
     await db.init_db(min_size=2, max_size=20)
     load_providers()
     yield
-    await background.drain()
+    await tracing.drain()
     await kv.close_kv()
     await db.close_db()
 

@@ -2,8 +2,8 @@
 
     uvicorn tomato.control.app:app --port 8081
 
-It owns the prompt registry and eval runs, and will own teams, keys, budgets,
-routing policies and the dashboards. It is never on the path of an LLM
+It owns the prompt registry, eval runs and the dashboards, and will own
+teams, keys, budgets and routing policies. It is never on the path of an LLM
 request: if this service is down, the gateway keeps serving with the
 configuration it has. The two only meet in Postgres and Redis.
 """
@@ -173,3 +173,72 @@ async def eval_report(run_id: str):
     run = await db.pool().fetchrow("SELECT status, error FROM eval_runs WHERE id = $1", run_id)
     return {"status": run["status"] if run else "unknown", "error": run["error"] if run else None,
             "summary": summary, "details": details}
+
+
+# ------------------------------------------------------- observability -----
+
+REAL = "shadow_of IS NULL"  # shadow copies are experiments, not traffic; keep them out of the stats
+
+
+@app.get("/admin/api/overview", dependencies=[Depends(admin)])
+async def overview(hours: float = 24):
+    """The dashboard: p50/p95 latency, error rate, cache hit rate, spend by team."""
+    window = f"ts > now() - make_interval(secs => $1) AND {REAL}"
+    seconds = hours * 3600
+    aggregates = """
+        count(*) AS requests,
+        count(*) FILTER (WHERE status >= 500) AS errors,
+        count(*) FILTER (WHERE status BETWEEN 400 AND 499) AS rejected,
+        round((percentile_cont(0.5)  WITHIN GROUP (ORDER BY latency_ms))::numeric, 1) AS p50_ms,
+        round((percentile_cont(0.95) WITHIN GROUP (ORDER BY latency_ms))::numeric, 1) AS p95_ms,
+        round((percentile_cont(0.95) WITHIN GROUP (ORDER BY overhead_ms))::numeric, 1) AS overhead_p95_ms,
+        count(*) FILTER (WHERE cache LIKE 'hit%') AS cache_hits,
+        count(*) FILTER (WHERE cache <> 'bypass') AS cache_lookups,
+        count(*) FILTER (WHERE fallback) AS fallbacks,
+        COALESCE(round(sum(cost_inr), 4), 0) AS spend_inr,
+        COALESCE(sum(prompt_tokens + completion_tokens), 0) AS tokens"""
+    pool = db.pool()
+    totals = dict(await pool.fetchrow(f"SELECT {aggregates} FROM traces WHERE {window}", seconds))
+    by_team = rows(await pool.fetch(
+        f"""SELECT COALESCE(t.name, 'deleted team') AS team, {aggregates}
+            FROM traces LEFT JOIN teams t ON t.id = traces.team_id
+            WHERE {window} GROUP BY t.name ORDER BY sum(cost_inr) DESC NULLS LAST LIMIT 50""", seconds))
+    by_model = rows(await pool.fetch(
+        f"""SELECT COALESCE(provider, '-') AS provider, COALESCE(model, '-') AS model, {aggregates}
+            FROM traces WHERE {window} GROUP BY provider, model ORDER BY count(*) DESC""", seconds))
+    by_route = rows(await pool.fetch(
+        f"""SELECT COALESCE(route, 'default') AS route, {aggregates}
+            FROM traces WHERE {window} GROUP BY route ORDER BY count(*) DESC LIMIT 20""", seconds))
+    bucket = "minute" if hours <= 2 else "hour"
+    series = rows(await pool.fetch(
+        f"""SELECT date_trunc('{bucket}', ts) AS bucket, count(*) AS requests,
+                   count(*) FILTER (WHERE status >= 500) AS errors,
+                   round((percentile_cont(0.95) WITHIN GROUP (ORDER BY latency_ms))::numeric, 1) AS p95_ms,
+                   COALESCE(round(sum(cost_inr), 4), 0) AS spend_inr
+            FROM traces WHERE {window} GROUP BY 1 ORDER BY 1""", seconds))
+    return {"hours": hours, "totals": totals, "by_team": by_team, "by_model": by_model,
+            "by_route": by_route, "series": series}
+
+
+@app.get("/admin/api/traces", dependencies=[Depends(admin)])
+async def list_traces(team: str = "", session: str = "", limit: int = 100):
+    return rows(await db.pool().fetch(
+        """SELECT tr.id, tr.ts, t.name AS team, tr.route, tr.policy, tr.requested_model, tr.provider, tr.model,
+                  tr.status, tr.error, tr.stream, tr.cache, tr.fallback, tr.prompt_tokens, tr.completion_tokens,
+                  tr.cost_inr, round(tr.latency_ms::numeric, 1) AS latency_ms,
+                  round(tr.overhead_ms::numeric, 1) AS overhead_ms, tr.session_id, tr.prompt_ref, tr.variant,
+                  tr.shadow_of
+           FROM traces tr LEFT JOIN teams t ON t.id = tr.team_id
+           WHERE ($1 = '' OR t.name = $1) AND ($2 = '' OR tr.session_id = $2)
+           ORDER BY tr.ts DESC LIMIT $3""",
+        team, session, min(limit, 500)))
+
+
+@app.get("/admin/api/traces/{trace_id}", dependencies=[Depends(admin)])
+async def get_trace(trace_id: str):
+    row = await db.pool().fetchrow(
+        "SELECT tr.*, t.name AS team FROM traces tr LEFT JOIN teams t ON t.id = tr.team_id WHERE tr.id = $1",
+        trace_id)
+    if row is None:
+        raise HTTPException(404, "trace not found (the trace worker may not have written it yet)")
+    return dict(row)

@@ -2,7 +2,7 @@
 
 An internal LLM gateway for a company where many product teams call several LLM providers directly. One OpenAI-compatible API in front of the providers, with routing, fallbacks, caching, guardrails, budgets, a prompt registry, evals and tracing, plus a reference refund-resolution agent that runs on it.
 
-> **Status: work in progress.** M1 to M6 (gateway API, routing and resilience, budgets and rate limits, semantic cache, guardrails, prompt registry and evals) are built and tested on mock providers; M7, M8 and the deployment are not started. See [Feature status](#feature-status) for exactly what has been run and how. The design is in [ARCHITECTURE.md](ARCHITECTURE.md).
+> **Status: work in progress.** M1 to M7 (gateway API, routing and resilience, budgets and rate limits, semantic cache, guardrails, prompt registry and evals) and M7 (observability) are built and tested on mock providers; M8 and the deployment are not started. See [Feature status](#feature-status) for exactly what has been run and how. The design is in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## The problem
 
@@ -19,7 +19,7 @@ An internal LLM gateway for a company where many product teams call several LLM 
 | --- | --- | --- |
 | Gateway (data plane) | OpenAI-compatible API, streaming and tool calls, on the hot path | Built (M1 to M5) |
 | Control plane + admin UI | Teams, API keys, budgets, routing policies, prompt registry | Admin API for prompts, datasets and evals. Teams, keys and the UI are not started |
-| Trace worker | Gateway → queue → trace store, never blocks a request | Not started |
+| Trace worker | Gateway → queue → trace store, never blocks a request | Built |
 | Eval runner | Background jobs comparing prompt versions and models | Built |
 | Reference app | Refund-resolution agent that reaches LLMs only through the gateway | Not started |
 
@@ -40,6 +40,7 @@ uv run uvicorn tomato.gateway.app:app --port 8080
 # in two more terminals, for the prompt registry and evals
 uv run uvicorn tomato.control.app:app --port 8081
 uv run python -m tomato.workers.eval_runner
+uv run python -m tomato.workers.trace_worker
 ```
 
 **Without provider keys:** set `ENABLE_MOCK_PROVIDER=1` in `.env`. Two fake providers (`mock-a`, `mock-b`) answer instantly and for free. They are what the test suite uses, and they do not count toward the brief's "2 real providers". Next to a real provider, the mocks are only reachable by naming a mock model.
@@ -142,6 +143,28 @@ The threshold (`cache_threshold`), lifetime (`cache_ttl_s`) and an on/off switch
 
 **JSON-schema output.** With `response_format: {"type": "json_schema", ...}` the schema is added to the prompt, the answer is validated, and on failure the model gets one repair attempt with the validation errors. Still invalid is a 422 `schema_validation_failed`, never bad data. A streamed request with a schema is buffered, validated, then replayed as a stream. An unusable schema is rejected with a 400 before any model call.
 
+## Observability
+
+Every request produces one trace: team, key, route, policy, requested and serving model, provider, status, every attempt, tokens, ₹ cost, total latency, time to first byte, gateway overhead, cache result, fallback, the registry prompt used, what PII was redacted, and the redacted request and response. Rejected requests (429s, blocked topics) are traced too.
+
+The gateway never writes a trace to Postgres. When a request ends it drops one message on a Redis Stream and moves on; the trace worker reads the stream through a consumer group and inserts in batches. If the worker or the trace store is down, requests are unaffected and messages wait in the stream.
+
+| Guarantee | How |
+| --- | --- |
+| At-least-once from the queue | A message is acknowledged only after its batch is committed |
+| Recovery | Any worker takes over messages that have sat unacknowledged for a minute, so a crashed worker loses nothing |
+| No duplicates | The trace id is the primary key and the insert is `ON CONFLICT DO NOTHING` |
+
+The trace id is the completion id the caller received (`X-Tomato-Trace-Id`), so a support question starts from the id the app already has. `Server-Timing` and `X-Tomato-Overhead-Ms` report how much of the latency was the gateway's own.
+
+The dashboard data is served by the control plane:
+
+| Call | Returns |
+| --- | --- |
+| `GET /admin/api/overview?hours=24` | p50 and p95 latency, error rate, cache hit rate, fallbacks, spend and tokens: totals, by team, by model, by route, and a time series |
+| `GET /admin/api/traces?team=&session=` | Recent traces |
+| `GET /admin/api/traces/{id}` | One trace in full |
+
 ## Prompt registry and evals
 
 **Registry.** A prompt has numbered versions that are never edited in place, and one pointer to the live version. Instead of hard-coding its system prompt, a caller sends:
@@ -203,7 +226,7 @@ The brief's automated tests call these, so they must be kept exactly.
 | M4 | Semantic cache: embedding-based, configurable threshold and TTL, isolated per team, hit-rate metric | Built. Passes its tests with a stand-in embedder (it measures word overlap, not meaning): exact and similar hits, per-team isolation, per-team threshold and TTL, hit rate, no hit across different numbers or system prompts. Real embeddings and the model confirmation step have not been run from this repository |
 | M5 | Guardrails: PII redaction (phone, email, Aadhaar, PAN), blocked topics, JSON-schema validation with one repair retry | Built. Passes its tests on the mock providers: the four PII patterns in messages, tool results and tool-call arguments; blocked topics by keyword and word list; schema validation, one repair, 422 when unrepairable. The model-based topic judge needs a real provider and has not been run from this repository |
 | M6 | Prompt registry and evals: versioned prompts, eval datasets, v1 vs v2 across 2 models, promote without deploy | Built. Passes its tests on the mock providers: immutable versions, variables, promotion picked up without a restart, an eval run of 2 versions × 2 models end to end with accuracy, latency and cost per cell. Accuracy on mocks is meaningless; a run on real models has not been done from this repository. There is no UI yet, only the admin API |
-| M7 | Observability: a trace per request (route, provider, tokens, ₹, latency, cache hit, fallback); dashboard with p50/p95 latency, error rate and spend by team | Not started |
+| M7 | Observability: a trace per request (route, provider, tokens, ₹, latency, cache hit, fallback); dashboard with p50/p95 latency, error rate and spend by team | Built. Passes its tests on the mock providers: every request, stream, cache hit and rejection becomes a trace through the queue; a crashed worker's traces are recovered; redelivery stores once; a dead queue never fails a request. The dashboard is an API (`/admin/api/overview`) with no UI yet |
 | M8 | Reference agent: refund agent with tools on a mock orders database, traces visible | Not started |
 | G1 | Admin UI for teams, keys, budgets and policies | Not started |
 | G2 | Load test: 50 concurrent streams, gateway overhead p95 under 50 ms | Not started |
@@ -220,6 +243,7 @@ tomato/
   control/app.py   the control plane: admin API for prompts, datasets and evals
   workers/
     eval_runner.py claims queued eval runs and executes them through the gateway
+    trace_worker.py reads the trace stream and writes batches to Postgres
   config.py        every setting, read from the environment in one place
   db.py            Postgres pool and schema migration
   kv.py            Redis client and key prefixing
@@ -232,6 +256,7 @@ tomato/
     limits.py      rate limit and budget check in one Redis script; usage accounting
     guardrails.py  PII redaction, blocked topics, JSON-schema validation and repair
     prompts.py     resolves and renders registry prompts on the hot path
+    tracing.py     publishes a finished request's trace to the queue
     cache.py       the semantic cache: scope, guard, similarity, confirmation
     embeddings.py  text -> vector, with a stand-in for runs without a provider
     router.py      policy -> ordered list of candidate models

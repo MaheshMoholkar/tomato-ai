@@ -9,9 +9,9 @@ import pytest_asyncio
 from tomato import auth, db, seed
 from tomato.config import settings
 from tomato.control.app import app as control_app
-from tomato.gateway import prompts
+from tomato.gateway import prompts, tracing
 from tomato.gateway.app import app as gateway_app
-from tomato.workers import eval_runner
+from tomato.workers import eval_runner, trace_worker
 
 from conftest import ask
 
@@ -178,3 +178,31 @@ async def test_a_queued_run_is_claimed_by_exactly_one_runner(control):
     claims = await asyncio.gather(*[eval_runner.claim_run() for _ in range(5)])
     assert len([c for c in claims if c is not None]) == 1
     await db.pool().execute("DELETE FROM eval_runs WHERE status = 'running'")
+
+
+# ----------------------------------------------------------- dashboard
+async def test_dashboard_reports_latency_errors_and_spend_by_team(client, control, team):
+    headers = await team()
+    context = await auth.lookup(headers["Authorization"].removeprefix("Bearer "))
+    long_prompt = "a long prompt so this team has the highest spend in the window " * 300
+    for i in range(3):
+        await client.post(URL, json=ask(f"{long_prompt}{i}"), headers={**headers, "X-Tomato-Route": "checkout"})
+    await client.post(URL, json=ask("all down"), headers={**headers, "X-Tomato-Chaos": "fail-provider=mock-a,mock-b"})
+    await tracing.drain()
+    await trace_worker.ensure_group()
+    while await trace_worker.process_batch("test", block_ms=50):
+        pass
+
+    overview = (await control.get("/admin/api/overview", params={"hours": 0.05})).json()
+    mine = overview["by_team"][0]                      # ordered by spend, highest first
+    assert mine["team"] == context.team_name
+    assert mine["requests"] == 4 and mine["errors"] == 1 and float(mine["spend_inr"]) > 0
+    assert mine["p50_ms"] is not None and float(mine["p95_ms"]) >= float(mine["p50_ms"])
+    assert overview["totals"]["requests"] >= 4 and overview["series"]
+    assert any(row["route"] == "checkout" for row in overview["by_route"])
+
+    listed = (await control.get("/admin/api/traces", params={"team": context.team_name})).json()
+    assert len(listed) == 4 and {row["status"] for row in listed} == {200, 503}
+    detail = (await control.get(f"/admin/api/traces/{listed[0]['id']}")).json()
+    assert detail["team"] == context.team_name and "attempts" in detail
+    assert (await control.get("/admin/api/traces/chatcmpl-nope")).status_code == 404

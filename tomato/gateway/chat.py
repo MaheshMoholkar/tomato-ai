@@ -4,10 +4,9 @@ Read `_handle()` first. It is the whole request pipeline in order:
 
     authenticate -> rate limit & budget -> prompt registry -> PII redaction
     -> blocked topics -> route -> cache lookup -> provider call (with fallback)
-    -> schema check -> account usage -> respond -> [cache write]
+    -> schema check -> account usage -> respond -> [trace, cache write]
 
 Everything in square brackets happens after the caller has its answer.
-Tracing slots in at the end when it is built.
 """
 import asyncio
 import copy
@@ -25,7 +24,7 @@ from tomato import auth
 from tomato.auth import KeyContext
 from tomato.catalog import MODELS, ModelInfo
 from tomato.config import settings
-from tomato.gateway import background, cache, guardrails, limits, prompts, resilience, router as routing
+from tomato.gateway import cache, guardrails, limits, prompts, resilience, router as routing, tracing
 from tomato.gateway.errors import GatewayError
 from tomato.gateway.providers import PROVIDERS
 from tomato.gateway.providers.base import ProviderError, estimate_tokens
@@ -38,7 +37,8 @@ REPLAY_CHUNK_CHARS = 24
 
 @dataclass
 class Ctx:
-    """Everything we learn about one request as it moves through the pipeline."""
+    """Everything we learn about one request as it moves through the pipeline.
+    At the end it becomes the trace."""
     trace_id: str
     started: float
     key: KeyContext | None = None
@@ -46,22 +46,32 @@ class Ctx:
     policy: str = ""
     requested_model: str = ""
     stream: bool = False
+    session_id: str | None = None
     prompt_ref: str | None = None
     cache: str = "bypass"
     attempts: list = field(default_factory=list)
     provider: str | None = None
     model: str | None = None
     status: int = 200
+    error: str | None = None
     usage: dict = field(default_factory=lambda: dict(ZERO_USAGE))
     cost_inr: float = 0.0
     extra_cost_inr: float = 0.0   # guardrail and embedding calls made on the caller's behalf, not yet billed
     similarity: float | None = None
+    upstream_ms: float = 0.0      # time spent waiting on providers (chat, embeddings, topic judge)
+    ttfb_ms: float | None = None
+    overhead_ms: float | None = None
     pii: dict = field(default_factory=dict)
-    repaired: bool = False        # the JSON-schema repair retry was used
+    request_log: dict | None = None
+    response_text: str = ""
     limit_headers: dict = field(default_factory=dict)
     hold: str | None = None       # budget hold placed at admission; released when the request ends
     hold_deferred: bool = False   # True while a live stream is still running (it releases at its end)
+    repaired: bool = False        # the JSON-schema repair retry was used
     emitted: bool = False
+
+    def elapsed_ms(self) -> float:
+        return (time.perf_counter() - self.started) * 1000
 
     @property
     def fallback(self) -> bool:
@@ -81,18 +91,6 @@ def _chaos_providers(request: Request) -> set[str]:
     if not match:
         return set()
     return {name.strip().lower() for name in re.split(r"[,\s]+", match.group(1)) if name.strip()}
-
-
-async def _authenticate(request: Request) -> KeyContext:
-    header = request.headers.get("authorization", "")
-    scheme, _, token = header.partition(" ")
-    if scheme.lower() != "bearer" or not token.strip():
-        raise GatewayError(401, "Missing API key. Send 'Authorization: Bearer <key>'.",
-                           "invalid_request_error", "missing_api_key")
-    key = await auth.lookup(token.strip())
-    if key is None:
-        raise GatewayError(401, "Incorrect API key provided.", "invalid_request_error", "invalid_api_key")
-    return key
 
 
 def _reject_constant(name: str):
@@ -115,6 +113,7 @@ async def _read_body(request: Request):
         raise GatewayError(400, "Request body must be valid JSON (UTF-8, no NaN or Infinity).",
                            "invalid_request_error", "invalid_json")
     return body
+
 
 ROLES = {"system", "developer", "user", "assistant", "tool", "function"}
 
@@ -155,6 +154,18 @@ def _validate(body) -> None:
         bad("'response_format' must be an object with a 'type'.")
 
 
+async def _authenticate(request: Request) -> KeyContext:
+    header = request.headers.get("authorization", "")
+    scheme, _, token = header.partition(" ")
+    if scheme.lower() != "bearer" or not token.strip():
+        raise GatewayError(401, "Missing API key. Send 'Authorization: Bearer <key>'.",
+                           "invalid_request_error", "missing_api_key")
+    key = await auth.lookup(token.strip())
+    if key is None:
+        raise GatewayError(401, "Incorrect API key provided.", "invalid_request_error", "invalid_api_key")
+    return key
+
+
 def _estimate_cost_inr(body: dict, planned: ModelInfo) -> float:
     """A guess at what this request will cost, used as its budget hold: prompt
     size at ~4 characters per token plus the output it may produce, priced at
@@ -166,18 +177,115 @@ def _estimate_cost_inr(body: dict, planned: ModelInfo) -> float:
     return planned.cost_inr(prompt_tokens, output_tokens)
 
 
+def _truncate(value, limit: int = 4000):
+    if isinstance(value, str) and len(value) > limit:
+        return value[:limit] + f"…[{len(value) - limit} more chars]"
+    return value
+
+
+def _request_log(body: dict) -> dict:
+    """What we keep of a request in its trace. Built from the REDACTED body."""
+    messages = []
+    for message in body.get("messages", []):
+        entry = {"role": message.get("role"), "content": _truncate(guardrails.text_of(message.get("content")))}
+        if message.get("tool_calls"):
+            entry["tool_calls"] = [
+                {"name": c["function"]["name"], "arguments": _truncate(c["function"].get("arguments"))}
+                for c in message["tool_calls"]
+            ]
+        if message.get("tool_call_id"):
+            entry["tool_call_id"] = message["tool_call_id"]
+        messages.append(entry)
+    return {
+        "model": body.get("model"),
+        "messages": messages,
+        "tools": [t["function"]["name"] for t in body.get("tools") or [] if t.get("function")],
+    }
+
+
+def _headers(ctx: Ctx) -> dict:
+    """Response headers that make the gateway's decisions visible to callers and tests."""
+    headers = {
+        "X-Tomato-Trace-Id": ctx.trace_id,
+        "X-Tomato-Provider": ctx.provider or "none",
+        "X-Tomato-Model": ctx.model or "none",
+        "X-Tomato-Policy": ctx.policy,
+        "X-Tomato-Cache": "hit" if ctx.cache.startswith("hit") else "miss" if ctx.cache == "miss" else "bypass",
+        "X-Tomato-Cache-Kind": ctx.cache,   # hit-exact | hit-semantic | hit-verified | miss | bypass
+        "X-Tomato-Fallback": "true" if ctx.fallback else "false",
+        "X-Tomato-Attempts": ",".join(
+            f"{a.provider}:{'skipped' if a.error.startswith('circuit open') else a.status}" for a in ctx.attempts
+        ),
+        "X-Tomato-Overhead-Ms": f"{ctx.overhead_ms or 0:.1f}",
+        **ctx.limit_headers,
+    }
+    headers["X-Cache"] = headers["X-Tomato-Cache"].upper()   # the CDN convention (HIT / MISS), for tools that look for it
+    headers["Server-Timing"] = f"upstream;dur={ctx.upstream_ms:.1f}, gateway;dur={ctx.overhead_ms or 0:.1f}"
+    headers["X-Request-Id"] = ctx.trace_id
+    headers["X-Tomato-Cost-Inr"] = f"{ctx.cost_inr:.6f}"
+    headers["X-Tomato-PII-Redacted"] = ",".join(f"{label}={n}" for label, n in sorted(ctx.pii.items())) or "none"
+    if ctx.prompt_ref:
+        headers["X-Tomato-Prompt"] = ctx.prompt_ref   # name@version of the registry prompt that was applied
+    if ctx.repaired:
+        headers["X-Tomato-Schema-Repaired"] = "true"
+    if ctx.similarity is not None:
+        # Shown on misses too: the best similarity found, so a threshold can be tuned from real traffic.
+        headers["X-Tomato-Cache-Similarity"] = f"{ctx.similarity:.4f}"
+    return headers
+
+
+def _metadata(ctx: Ctx) -> dict:
+    """The same facts as the headers, inside the JSON body, for callers that
+    cannot read response headers. OpenAI SDKs ignore fields they do not know."""
+    return {
+        "trace_id": ctx.trace_id, "provider": ctx.provider, "policy": ctx.policy, "route": ctx.route,
+        "cache": ctx.cache, "fallback": ctx.fallback, "cost_inr": round(ctx.cost_inr, 6),
+        "prompt": ctx.prompt_ref, "pii_redacted": ctx.pii, "schema_repaired": ctx.repaired,
+    }
+
+
 def _emit(ctx: Ctx) -> None:
-    """Close the books on a request. Called once per request, after the caller
-    has its answer."""
+    """Hand the finished trace to the async pipeline. Called once per request."""
     if ctx.emitted or ctx.key is None:
         return
     ctx.emitted = True
     if ctx.extra_cost_inr:
         # A cache hit or a rejected request never reached _account(): bill its helper calls here.
         ctx.cost_inr += ctx.extra_cost_inr
-        background.run_in_background(limits.record(ctx.key, 0, ctx.extra_cost_inr))
+        tracing.run_in_background(limits.record(ctx.key, 0, ctx.extra_cost_inr))
         ctx.extra_cost_inr = 0.0
-    background.run_in_background(limits.count(ctx.key, ctx.cache))
+    tracing.run_in_background(limits.count(ctx.key, ctx.cache))
+    latency = ctx.elapsed_ms()
+    if ctx.overhead_ms is None:
+        ctx.overhead_ms = max(0.0, latency - ctx.upstream_ms)
+    tracing.emit({
+        "id": ctx.trace_id,
+        "ts": time.time(),
+        "team_id": ctx.key.team_id,
+        "key_id": ctx.key.key_id,
+        "route": ctx.route,
+        "policy": ctx.policy,
+        "requested_model": ctx.requested_model,
+        "provider": ctx.provider,
+        "model": ctx.model,
+        "status": ctx.status,
+        "error": ctx.error,
+        "stream": ctx.stream,
+        "cache": ctx.cache,
+        "fallback": ctx.fallback,
+        "attempts": [a.as_dict() for a in ctx.attempts],
+        "prompt_tokens": ctx.usage.get("prompt_tokens", 0),
+        "completion_tokens": ctx.usage.get("completion_tokens", 0),
+        "cost_inr": ctx.cost_inr,
+        "latency_ms": latency,
+        "ttfb_ms": ctx.ttfb_ms,
+        "overhead_ms": ctx.overhead_ms,
+        "session_id": ctx.session_id,
+        "prompt_ref": ctx.prompt_ref,
+        "pii": ctx.pii,
+        "request": ctx.request_log,
+        "response": _truncate(guardrails.redact(ctx.response_text)[0], 8000),
+    })
 
 
 async def _call(ctx: Ctx, candidates: list[ModelInfo], call, chaos: set[str], timeout_s: float | None = None):
@@ -186,13 +294,16 @@ async def _call(ctx: Ctx, candidates: list[ModelInfo], call, chaos: set[str], ti
         result, candidate, attempts = await resilience.execute(candidates, call, chaos, timeout_s)
     except resilience.AllProvidersFailed as failure:
         ctx.attempts += failure.attempts
+        ctx.upstream_ms += sum(a.ms for a in failure.attempts)
         tried = ", ".join(f"{a.provider}/{a.model}: {a.error or a.status}" for a in failure.attempts) or "none available"
         raise GatewayError(503, f"All providers failed. Tried: {tried}", "api_error", "all_providers_failed")
     except resilience.UpstreamRejected as rejected:
         ctx.attempts += rejected.attempts
+        ctx.upstream_ms += sum(a.ms for a in rejected.attempts)
         raise GatewayError(rejected.error.status, f"{rejected.error.provider}: {rejected.error.message}",
                            "invalid_request_error", "upstream_rejected")
     ctx.attempts += attempts
+    ctx.upstream_ms += sum(a.ms for a in attempts)
     ctx.provider, ctx.model = candidate.provider, candidate.id
     return result, candidate
 
@@ -227,9 +338,13 @@ def _small_model(ctx: Ctx, chaos: set[str]):
 
     async def ask(messages: list[dict]) -> str:
         body = {"messages": messages, "max_tokens": 60}
-        response, judge, _ = await resilience.execute(
-            candidates, lambda c: PROVIDERS[c.provider].complete(c, body), chaos, timeout_s=6
-        )
+        started = time.perf_counter()
+        try:
+            response, judge, _ = await resilience.execute(
+                candidates, lambda c: PROVIDERS[c.provider].complete(c, body), chaos, timeout_s=6
+            )
+        finally:
+            ctx.upstream_ms += (time.perf_counter() - started) * 1000
         usage = response.get("usage") or {}
         ctx.extra_cost_inr += judge.cost_inr(usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0))
         return response["choices"][0]["message"].get("content") or ""
@@ -245,47 +360,8 @@ async def _store_in_cache(key: KeyContext, found, response: dict, model_id: str)
     try:
         await asyncio.wait_for(asyncio.shield(task), timeout=0.5)
     except asyncio.TimeoutError:
-        background._tasks.add(task)
-        task.add_done_callback(background._tasks.discard)
-
-
-def _headers(ctx: Ctx) -> dict:
-    """Response headers that make the gateway's decisions visible to callers and tests."""
-    headers = {
-        **ctx.limit_headers,
-        "X-Tomato-Cost-Inr": f"{ctx.cost_inr:.6f}",
-        "X-Tomato-PII-Redacted": ",".join(f"{label}={n}" for label, n in sorted(ctx.pii.items())) or "none",
-        "X-Tomato-Trace-Id": ctx.trace_id,
-        "X-Request-Id": ctx.trace_id,
-        "X-Tomato-Provider": ctx.provider or "none",
-        "X-Tomato-Model": ctx.model or "none",
-        "X-Tomato-Policy": ctx.policy,
-        "X-Tomato-Cache": "hit" if ctx.cache.startswith("hit") else "miss" if ctx.cache == "miss" else "bypass",
-        "X-Tomato-Cache-Kind": ctx.cache,   # hit-exact | hit-semantic | hit-verified | miss | bypass
-        "X-Tomato-Fallback": "true" if ctx.fallback else "false",
-        "X-Tomato-Attempts": ",".join(
-            f"{a.provider}:{'skipped' if a.error.startswith('circuit open') else a.status}" for a in ctx.attempts
-        ),
-    }
-    headers["X-Cache"] = headers["X-Tomato-Cache"].upper()   # the CDN convention (HIT / MISS), for tools that look for it
-    if ctx.prompt_ref:
-        headers["X-Tomato-Prompt"] = ctx.prompt_ref   # name@version of the registry prompt that was applied
-    if ctx.repaired:
-        headers["X-Tomato-Schema-Repaired"] = "true"
-    if ctx.similarity is not None:
-        # Shown on misses too: the best similarity found, so a threshold can be tuned from real traffic.
-        headers["X-Tomato-Cache-Similarity"] = f"{ctx.similarity:.4f}"
-    return headers
-
-
-def _metadata(ctx: Ctx) -> dict:
-    """The same facts as the headers, inside the JSON body, for callers that
-    cannot read response headers. OpenAI SDKs ignore fields they do not know."""
-    return {
-        "trace_id": ctx.trace_id, "provider": ctx.provider, "policy": ctx.policy,
-        "route": ctx.route, "cache": ctx.cache, "fallback": ctx.fallback, "cost_inr": round(ctx.cost_inr, 6),
-        "prompt": ctx.prompt_ref, "pii_redacted": ctx.pii, "schema_repaired": ctx.repaired,
-    }
+        tracing._background.add(task)
+        task.add_done_callback(tracing._background.discard)
 
 
 def _sse(payload: dict) -> str:
@@ -326,7 +402,9 @@ async def chat_completions(request: Request):
     try:
         return await _handle(request, ctx)
     except GatewayError as error:
-        ctx.status = error.status
+        # Rejected requests are traced too: a spike of 429s or blocked topics
+        # is exactly what a dashboard is for.
+        ctx.status, ctx.error = error.status, f"{error.code}: {error.message}"[:500]
         error.headers = {**_headers(ctx), **error.headers}
         _emit(ctx)
         raise
@@ -350,6 +428,7 @@ async def _handle(request: Request, ctx: Ctx):
     ctx.stream = bool(body.get("stream"))
     ctx.requested_model = str(body.get("model") or "auto")
     ctx.route = headers.get("x-tomato-route") or "default"
+    ctx.session_id = headers.get("x-tomato-session")
     # Policy, most specific first: an explicit header, a policy name used as the
     # model ("model": "fastest"), the named route's policy, the team default.
     ctx.policy = routing.normalize_policy(
@@ -375,12 +454,13 @@ async def _handle(request: Request, ctx: Ctx):
     body, ctx.prompt_ref = await prompts.apply(body)
 
     # 5. PII redaction. From here on, the only copy of the request in memory is
-    #    the redacted one, so nothing downstream (provider, logs) can leak it.
+    #    the redacted one, so nothing downstream (provider, cache, trace) can leak it.
     body["messages"], ctx.pii = guardrails.redact_messages(body["messages"])
     if body.get("user"):
         # OpenAI's `user` field identifies the end user to the provider. Apps often put an
         # email or phone number there, so the provider gets a stable one-way hash instead.
         body["user"] = "u_" + hashlib.sha256(f"{key.team_id}:{body['user']}".encode()).hexdigest()[:24]
+    ctx.request_log = _request_log(body)
 
     # 6. Blocked topics.
     if key.blocked_topics:
@@ -412,13 +492,13 @@ async def _handle(request: Request, ctx: Ctx):
             return (await ask(cache.same_question_messages(stored, new))).strip().upper().startswith("YES")
 
         found = await cache.lookup(key, cache_body, ctx.policy, confirm=same_question if ask else None)
+        ctx.upstream_ms += found.embed_ms
         ctx.extra_cost_inr += found.embed_cost_inr
         ctx.cache, ctx.similarity = found.kind, found.similarity
         if found.response is not None:
             return _serve_cached(ctx, found, include_usage)
 
-    # 9. Call the model. A stream with a schema is buffered: a document that is
-    #    still arriving cannot be validated.
+    # 9. Call the model.
     if ctx.stream and schema is None:
         return await _stream(ctx, key, body, candidates, chaos, found, include_usage)
 
@@ -448,8 +528,8 @@ async def _handle(request: Request, ctx: Ctx):
     message = response["choices"][0]["message"]
 
     # 10. Validate structured output; on failure give the model one chance to fix it.
-    #    A reply that is a tool call has no content to validate yet: the JSON comes
-    #    on a later turn, after the caller has run the tool.
+    #     A reply that is a tool call has no content to validate yet: the JSON comes
+    #     on a later turn, after the caller has run the tool.
     if schema is not None and not message.get("tool_calls"):
         valid, cleaned, errors = guardrails.validate_output(message.get("content") or "", schema)
         if not valid:
@@ -463,6 +543,7 @@ async def _handle(request: Request, ctx: Ctx):
             message = response["choices"][0]["message"]
             valid, cleaned, errors = guardrails.validate_output(message.get("content") or "", schema)
             if not valid:
+                ctx.response_text = message.get("content") or ""
                 raise GatewayError(
                     422, "The model's output did not match the requested JSON schema after one repair attempt: "
                     + "; ".join(errors), "api_error", "schema_validation_failed",
@@ -471,10 +552,12 @@ async def _handle(request: Request, ctx: Ctx):
 
     response["id"] = ctx.trace_id
     response["usage"] = ctx.usage  # includes the repair call, if there was one
+    ctx.response_text = message.get("content") or json.dumps(message.get("tool_calls") or "")
 
     cacheable = found is not None and response["choices"][0].get("finish_reason") == "stop" and not message.get("tool_calls")
     if cacheable:
         await _store_in_cache(key, found, response, candidate.id)
+    ctx.overhead_ms = max(0.0, ctx.elapsed_ms() - ctx.upstream_ms)
     _emit(ctx)
 
     if ctx.stream:
@@ -489,6 +572,8 @@ def _serve_cached(ctx: Ctx, found: cache.Lookup, include_usage: bool):
     # A cache hit used no provider tokens, so it reports and bills none.
     response["usage"] = dict(ZERO_USAGE)
     ctx.provider, ctx.model = "cache", response.get("model")
+    ctx.response_text = response["choices"][0]["message"].get("content") or ""
+    ctx.overhead_ms = max(0.0, ctx.elapsed_ms() - ctx.upstream_ms)
     _emit(ctx)
     headers = _headers(ctx)
     if ctx.stream:
@@ -496,7 +581,7 @@ def _serve_cached(ctx: Ctx, found: cache.Lookup, include_usage: bool):
     return JSONResponse({**response, "x_tomato": _metadata(ctx)}, headers=headers)
 
 
-async def _stream(ctx: Ctx, key: KeyContext, body: dict, candidates: list[ModelInfo], chaos: set[str], found, include_usage: bool):
+async def _stream(ctx: Ctx, key: KeyContext, body: dict, candidates, chaos, found, include_usage: bool):
     """Streaming with fallback.
 
     The trick: do not send the HTTP response until the first chunk WITH SUBSTANCE
@@ -525,6 +610,8 @@ async def _stream(ctx: Ctx, key: KeyContext, body: dict, candidates: list[ModelI
         ctx, candidates, open_stream, chaos, timeout_s=settings.first_chunk_timeout_s
     )
     ctx.hold_deferred = True   # from here the stream owns the hold; finish() releases it via _account()
+    ctx.ttfb_ms = ctx.elapsed_ms()
+    ctx.overhead_ms = max(0.0, ctx.ttfb_ms - ctx.upstream_ms)
 
     text_parts: list[str] = []
     state = {"usage": None, "finish_reason": None, "tool_calls": False, "done": False}
@@ -557,6 +644,7 @@ async def _stream(ctx: Ctx, key: KeyContext, body: dict, candidates: list[ModelI
             "completion_tokens": estimate_tokens(text),
         }
         await _account(ctx, candidate, usage)
+        ctx.response_text = text or ("[tool calls]" if state["tool_calls"] else "")
         if found is not None and ctx.status == 200 and state["finish_reason"] == "stop" and not state["tool_calls"] and text:
             stored = {
                 "id": ctx.trace_id, "object": "chat.completion", "created": int(time.time()), "model": candidate.id,
@@ -579,14 +667,15 @@ async def _stream(ctx: Ctx, key: KeyContext, body: dict, candidates: list[ModelI
             await finish()  # budgets are updated before the stream is declared done
             yield "data: [DONE]\n\n"
         except ProviderError as error:
-            ctx.status = 502
+            ctx.status, ctx.error = 502, f"stream interrupted: {error.message}"[:300]
             await finish()
             yield _sse({"error": {"message": f"Upstream stream interrupted: {error.message}", "type": "api_error", "code": "stream_interrupted"}})
             yield "data: [DONE]\n\n"
         finally:
             if not state["done"]:
-                # The caller hung up mid-stream. Still bill what was generated.
-                background.run_in_background(finish())
+                # The caller hung up mid-stream. Still bill and trace what was generated.
+                ctx.error = ctx.error or "client disconnected"
+                tracing.run_in_background(finish())
 
     return StreamingResponse(generate(), media_type="text/event-stream", headers={
         **_headers(ctx), "Cache-Control": "no-cache", "X-Accel-Buffering": "no",

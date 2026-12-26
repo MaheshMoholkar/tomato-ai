@@ -1,4 +1,4 @@
-"""Redis (Valkey) access, for state that must be fast and shared between
+"""Redis (Valkey) access. Used for things that must be fast and shared between
 gateway replicas: rate-limit windows, budget counters, the exact-match cache
 and the trace queue."""
 import redis.asyncio as redis
@@ -6,6 +6,8 @@ import redis.asyncio as redis
 from tomato.config import settings
 
 _client: redis.Redis | None = None
+
+TRACE_STREAM = "traces"
 
 
 def client() -> redis.Redis:

@@ -102,6 +102,41 @@ CREATE TABLE IF NOT EXISTS eval_results (
     PRIMARY KEY (run_id, item_id, version, model)
 );
 
+-- ---------- observability ----------
+CREATE TABLE IF NOT EXISTS traces (
+    id                text PRIMARY KEY,             -- same id the client sees as the completion id
+    ts                timestamptz NOT NULL DEFAULT now(),
+    team_id           uuid,
+    key_id            uuid,
+    route             text,
+    policy            text,
+    requested_model   text,
+    provider          text,
+    model             text,
+    status            integer NOT NULL,
+    error             text,
+    stream            boolean NOT NULL DEFAULT false,
+    cache             text NOT NULL DEFAULT 'miss', -- hit-exact | hit-semantic | miss | bypass
+    fallback          boolean NOT NULL DEFAULT false,
+    attempts          jsonb NOT NULL DEFAULT '[]',
+    prompt_tokens     integer NOT NULL DEFAULT 0,
+    completion_tokens integer NOT NULL DEFAULT 0,
+    cost_inr          numeric NOT NULL DEFAULT 0,
+    latency_ms        real NOT NULL DEFAULT 0,      -- total, as the client saw it
+    ttfb_ms           real,                         -- time to first byte (streams)
+    overhead_ms       real,                         -- latency minus time spent waiting on providers
+    session_id        text,                         -- groups the steps of one agent conversation
+    prompt_ref        text,                         -- e.g. refund-agent@2
+    variant           text,                         -- A/B arm
+    shadow_of         text,                         -- set on shadow copies: id of the real request
+    pii               jsonb NOT NULL DEFAULT '{}',  -- counts of what was redacted
+    request           jsonb,                        -- redacted
+    response          text                          -- redacted
+);
+CREATE INDEX IF NOT EXISTS traces_ts ON traces (ts DESC);
+CREATE INDEX IF NOT EXISTS traces_team_ts ON traces (team_id, ts DESC);
+CREATE INDEX IF NOT EXISTS traces_session ON traces (session_id) WHERE session_id IS NOT NULL;
+
 -- ---------- semantic cache ----------
 CREATE TABLE IF NOT EXISTS semantic_cache (
     id         bigserial PRIMARY KEY,
