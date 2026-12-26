@@ -4,7 +4,7 @@ An internal LLM gateway for a company where many product teams call several LLM 
 
 > **Live: https://gateway-production-2b69fe62.up.railway.app**
 >
-> **Status, 26 Dec 2026.** Every mandatory requirement (M1 to M8), the three good-to-haves and the three bonus items are built and pass 155 automated tests on mock providers. On the live deployment, with two real providers (Anthropic direct, and OpenRouter serving OpenAI's GPT models and embeddings): 86 black-box checks of M1 to M5 all pass, an eval run compared two prompt versions on two models, the refund agent completed a three-tool refund, and its traces, the dashboard and the MCP server returned the data. Shadow traffic and A/B routing have run only on mocks. [Feature status](#feature-status) says, per item, exactly what was run. The design is in [ARCHITECTURE.md](ARCHITECTURE.md).
+> **Status, 26 Dec 2026.** Every mandatory requirement (M1 to M8), the three good-to-haves and the three bonus items are built and pass 155 automated tests on mock providers. On the live deployment, with two real providers (Anthropic direct, and OpenRouter serving OpenAI's GPT models and embeddings): 86 black-box checks of M1 to M5 all pass, an eval run compared two prompt versions on two models, the refund agent completed a three-tool refund, and its traces, the dashboard and the MCP server returned the data. Shadow traffic and A/B routing were each run once on the live deployment with a small test team. [Feature status](#feature-status) says, per item, exactly what was run. The design is in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## The problem
 
@@ -182,6 +182,27 @@ It runs over HTTP at `/mcp` on the control plane (stateless JSON, admin token as
 
 Both are per-team settings in the `teams` table (`shadow_model`, `shadow_rate`, `ab_model_a`, `ab_model_b`, `ab_percent_b`).
 
+One run of each on the live deployment, 26 Dec 2026, with test teams and short prompts (`max_tokens` 80 and 40, cache off):
+
+| Shadow run, 5 requests | Live: `claude-haiku-5-5` | Shadow: `openai/gpt-6-luna` |
+| --- | --- | --- |
+| Average latency | 822 ms | 578 ms |
+| Cost for the 5 | ₹0.0155 | ₹0.0067 |
+| Errors | 0 | 0 |
+| Text overlap between the two answers | 0.45 average | |
+
+The team's usage showed ₹0.0155 after the run: the live answers only.
+
+| A/B run | Arm A: `claude-haiku-5-5` | Arm B: `openai/gpt-6-luna` |
+| --- | --- | --- |
+| Requests | 11 | 8 |
+| Error rate | 0% | 0% |
+| p50 / p95 latency | 447 / 722 ms | 471 / 506 ms |
+| Average cost | ₹0.00081 | ₹0.00065 |
+| Votes | 1 (liked) | 1 (disliked) |
+
+Sixteen sessions split 8 and 8; arm A has three more requests because one session was sent three times to check it stays on one arm. The two votes were test votes to exercise the feedback path, not user opinions. These samples are far too small to choose a model; they show the mechanism working.
+
 ## The refund agent
 
 The reference app is an ordinary customer of the platform. It holds no provider keys and does not know which model answers: it uses the stock OpenAI SDK with its base URL set to the gateway, sends `"model": "auto"`, and takes its system prompt from the prompt registry (`refund-agent`). Its team's policy is `quality`.
@@ -335,9 +356,9 @@ The brief's automated tests call these, so they must be kept exactly.
 | M8 | Reference agent: refund agent with tools on a mock orders database, traces visible | Built. Passes its tests on the mock providers: the refund policy for all eight seeded orders, idempotent refunds, and the agent loop through the gateway with its traces grouped by session. The mock model takes a single tool step. On the live deployment, on Claude: asked to refund the cancelled order `ORD-1004`, the agent called `get_order`, `check_refund_eligibility` and `issue_refund`, and refunded ₹380 |
 | G1 | Admin UI for teams, keys, budgets and policies | Built. The admin API behind it is tested (teams, keys, revocation, routes, budgets applied without a restart); the page itself was opened in a browser against a local run (dashboard, teams and traces pages loaded with data and no console errors); it has no automated browser tests |
 | G2 | Load test: 50 concurrent streams, gateway overhead p95 under 50 ms | Built and run on a laptop against the mock provider: p95 overhead 22.6 ms measured from the client. See [Load test](#load-test) |
-| G3 | Shadow traffic to a candidate model with a comparison report | Built. Passes its tests on the mock providers: the copy runs after the response, is stored as its own trace linked to the real one, and the report compares latency, cost and text overlap. Not yet run against real providers from this repository |
+| G3 | Shadow traffic to a candidate model with a comparison report | Built. Passes its tests on the mock providers: the copy runs after the response, is stored as its own trace linked to the real one, and the report compares latency, cost and text overlap. On the live deployment: a test team served by `claude-haiku-5-5` with `openai/gpt-6-luna` as the shadow at rate 1; 5 requests produced 5 linked pairs with no shadow errors, and the team was billed for the live answers only. See [the result](#experiments-shadow-traffic-and-ab-routing) |
 | Bonus | MCP server over the platform | Built. Four read-only tools over the traces, served at `/mcp` on the control plane behind the admin token, or over stdio. Tested by calling the tools and listing them over HTTP. On the live deployment a `tools/call` of `platform_health` over HTTP returned traffic, latency and both providers' breaker states; it has not been used from an MCP client application |
-| Bonus | A/B routing with online metrics | Built. Passes its tests on the mock providers: a sticky split of `auto` traffic between two models, with error rate, latency, cost and user votes per arm. Not yet run against real providers from this repository |
+| Bonus | A/B routing with online metrics | Built. Passes its tests on the mock providers: a sticky split of `auto` traffic between two models, with error rate, latency, cost and user votes per arm. On the live deployment: a 50/50 split of 16 sessions landed 8 and 8, three requests on one session stayed on one arm, and two test votes showed up in the report |
 | Bonus | PII detection for Hindi text | Built with M5: Devanagari digits and emails inside Hindi text are redacted. Unit-tested |
 | | Deployment (live link) | Live on Railway: five services from one image, managed Postgres (with pgvector) and Redis. Only the gateway is public; it forwards `/admin`, `/agent` and `/mcp`. Railway health-checks the gateway on `/readyz` |
 
@@ -451,7 +472,7 @@ Every check is independent of the code's author — an outside contract, a provi
 
 ### What the checking does not cover
 
-- Shadow traffic and A/B routing have run only on mock providers.
+- Shadow traffic and A/B routing were each run once on the live deployment, with a handful of requests.
 - The load test was run locally against a mock provider, not against the deployment.
 - The eval result is one run of 14 items.
 - The admin UI has no automated browser tests.
