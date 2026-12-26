@@ -1,11 +1,12 @@
 """End-to-end tests of the gateway over HTTP, using the mock providers."""
 import asyncio
 import json
+from types import SimpleNamespace
 
 from tomato import auth, db, kv
 from tomato.catalog import MODELS
 from tomato.config import settings
-from tomato.gateway import chat, limits, tracing
+from tomato.gateway import cache, chat, limits, tracing
 from tomato.gateway.breaker import breaker_for
 from tomato.gateway.providers import PROVIDERS
 from tomato.workers import trace_worker
@@ -510,6 +511,24 @@ async def test_threshold_and_ttl_are_per_team_settings(client, team):
     await asyncio.sleep(1.2)
     expired = await client.post(URL, json=ask("how do I track my food order today"), headers=headers)
     assert expired.headers["x-tomato-cache"] == "miss"         # both tiers have expired
+
+
+async def test_a_cache_store_outage_is_a_miss_not_a_failed_request(client, team, monkeypatch):
+    headers = await team()
+    await client.post(URL, json=ask("how long does a refund take to arrive"), headers=headers)
+    await tracing.drain()
+
+    class BrokenPool:
+        async def fetchrow(self, *args, **kwargs):
+            raise ConnectionError("postgres is down")
+        async def execute(self, *args, **kwargs):
+            raise ConnectionError("postgres is down")
+
+    # Replace the database handle the cache module uses, so only the cache sees the outage.
+    monkeypatch.setattr(cache, "db", SimpleNamespace(pool=lambda: BrokenPool()))
+    reply = await client.post(URL, json=ask("how long will a refund take to arrive"), headers=headers)
+    assert reply.status_code == 200 and reply.headers["x-tomato-cache"] == "miss"
+    assert reply.json()["choices"][0]["message"]["content"]         # answered by a provider instead
 
 
 async def test_tool_conversations_and_disabled_teams_bypass_the_cache(client, team):

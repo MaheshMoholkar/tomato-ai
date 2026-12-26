@@ -146,14 +146,17 @@ async def lookup(key: KeyContext, body: dict, policy: str, confirm=None) -> Look
         result.embed_cost_inr = embeddings.cost_inr(result.question)
 
     # `<=>` is pgvector's cosine DISTANCE (0 = identical), so similarity = 1 - distance.
-    row = await db.pool().fetchrow(
-        """SELECT id, prompt, response, 1 - (embedding <=> $4::vector) AS similarity
-           FROM semantic_cache
-           WHERE team_id = $1 AND scope = $2 AND guard = $3 AND expires_at > now()
-           ORDER BY embedding <=> $4::vector
-           LIMIT 1""",
-        key.team_id, result.scope, result.guard, result.embedding,
-    )
+    try:
+        row = await db.pool().fetchrow(
+            """SELECT id, prompt, response, 1 - (embedding <=> $4::vector) AS similarity
+               FROM semantic_cache
+               WHERE team_id = $1 AND scope = $2 AND guard = $3 AND expires_at > now()
+               ORDER BY embedding <=> $4::vector
+               LIMIT 1""",
+            key.team_id, result.scope, result.guard, result.embedding,
+        )
+    except Exception:
+        return result  # the cache store is unreachable: a miss, never a failed request
     if row is None:
         return result
     result.similarity = float(row["similarity"])
@@ -173,7 +176,10 @@ async def lookup(key: KeyContext, body: dict, policy: str, confirm=None) -> Look
         result.embed_ms += (time.perf_counter() - started) * 1000
     if result.kind != "miss":
         result.response = row["response"]
-        await db.pool().execute("UPDATE semantic_cache SET hits = hits + 1 WHERE id = $1", row["id"])
+        try:
+            await db.pool().execute("UPDATE semantic_cache SET hits = hits + 1 WHERE id = $1", row["id"])
+        except Exception:
+            pass  # the hit counter is a statistic; the answer is already in hand
     return result
 
 
