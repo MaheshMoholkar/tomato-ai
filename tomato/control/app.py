@@ -242,3 +242,14 @@ async def get_trace(trace_id: str):
     if row is None:
         raise HTTPException(404, "trace not found (the trace worker may not have written it yet)")
     return dict(row)
+
+
+# ------------------------------------------------------ reference app -----
+
+@app.get("/admin/api/orders", dependencies=[Depends(admin)])
+async def list_orders():
+    """The mock orders database the refund agent works on (customer phone numbers masked)."""
+    return rows(await db.pool().fetch(
+        """SELECT o.id, o.customer_name, o.restaurant, o.items, o.amount_inr, o.status, o.issue,
+                  o.delivered_late_min, r.amount_inr AS refunded_inr, r.status AS refund_status
+           FROM orders o LEFT JOIN refunds r ON r.order_id = o.id ORDER BY o.id"""))

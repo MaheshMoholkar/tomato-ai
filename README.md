@@ -2,7 +2,7 @@
 
 An internal LLM gateway for a company where many product teams call several LLM providers directly. One OpenAI-compatible API in front of the providers, with routing, fallbacks, caching, guardrails, budgets, a prompt registry, evals and tracing, plus a reference refund-resolution agent that runs on it.
 
-> **Status: work in progress.** M1 to M7 (gateway API, routing and resilience, budgets and rate limits, semantic cache, guardrails, prompt registry and evals) and M7 (observability) are built and tested on mock providers; M8 and the deployment are not started. See [Feature status](#feature-status) for exactly what has been run and how. The design is in [ARCHITECTURE.md](ARCHITECTURE.md).
+> **Status: work in progress.** M1 to M8 (gateway API, routing and resilience, budgets and rate limits, semantic cache, guardrails, prompt registry and evals) M7 (observability) and M8 (the reference agent) are built and tested on mock providers. The admin UI and the deployment are not started. See [Feature status](#feature-status) for exactly what has been run and how. The design is in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## The problem
 
@@ -21,7 +21,7 @@ An internal LLM gateway for a company where many product teams call several LLM 
 | Control plane + admin UI | Teams, API keys, budgets, routing policies, prompt registry | Admin API for prompts, datasets and evals. Teams, keys and the UI are not started |
 | Trace worker | Gateway → queue → trace store, never blocks a request | Built |
 | Eval runner | Background jobs comparing prompt versions and models | Built |
-| Reference app | Refund-resolution agent that reaches LLMs only through the gateway | Not started |
+| Reference app | Refund-resolution agent that reaches LLMs only through the gateway | Built |
 
 ## Stack
 
@@ -41,6 +41,7 @@ uv run uvicorn tomato.gateway.app:app --port 8080
 uv run uvicorn tomato.control.app:app --port 8081
 uv run python -m tomato.workers.eval_runner
 uv run python -m tomato.workers.trace_worker
+uv run uvicorn tomato.agent.app:app --port 8082
 ```
 
 **Without provider keys:** set `ENABLE_MOCK_PROVIDER=1` in `.env`. Two fake providers (`mock-a`, `mock-b`) answer instantly and for free. They are what the test suite uses, and they do not count toward the brief's "2 real providers". Next to a real provider, the mocks are only reachable by naming a mock model.
@@ -143,6 +144,32 @@ The threshold (`cache_threshold`), lifetime (`cache_ttl_s`) and an on/off switch
 
 **JSON-schema output.** With `response_format: {"type": "json_schema", ...}` the schema is added to the prompt, the answer is validated, and on failure the model gets one repair attempt with the validation errors. Still invalid is a 422 `schema_validation_failed`, never bad data. A streamed request with a schema is buffered, validated, then replayed as a stream. An unusable schema is rejected with a 400 before any model call.
 
+## The refund agent
+
+The reference app is an ordinary customer of the platform. It holds no provider keys and does not know which model answers: it uses the stock OpenAI SDK with its base URL set to the gateway, sends `"model": "auto"`, and takes its system prompt from the prompt registry (`refund-agent`). Its team's policy is `quality`.
+
+It is a loop: send the conversation and the tool descriptions; if the model answers with text, stop; if it asks for tools, run them, append the results and go again, for at most six steps.
+
+**The model proposes, the tool decides.** The refund policy is code in the tools, not text in the prompt. `issue_refund` re-checks eligibility itself, so a confused or manipulated model cannot refund more than the policy allows, and a `UNIQUE` constraint on the order makes a retried refund a no-op.
+
+| Seeded order | Situation | Outcome by policy |
+| --- | --- | --- |
+| `ORD-1004` | Cancelled by the restaurant, ₹380 | Full refund |
+| `ORD-1006` | Wrong item delivered, ₹310 | Full refund |
+| `ORD-1001` | Items missing, ₹450 | 30% |
+| `ORD-1003` | 72 minutes late, ₹620 | 20% |
+| `ORD-1002` | Delivered, no issue | Refused |
+| `ORD-1007` | Still in transit | Refused |
+| `ORD-1005` | ₹6,400 party order | Escalated to a human (above ₹1,000) |
+| `ORD-1008` | Foreign object reported | Escalated to a human (safety) |
+
+The order lookup returns the customer's phone number on purpose: the gateway redacts it before any provider sees the tool result. Every model call the agent makes carries the session id, so `GET /admin/api/traces?session=<id>` shows the whole conversation step by step.
+
+```bash
+curl -s localhost:8082/agent/chat -H 'Authorization: Bearer tomato-admin' -H 'Content-Type: application/json' \
+  -d '{"message": "My order ORD-1004 was cancelled by the restaurant. Can I get a refund?"}'
+```
+
 ## Observability
 
 Every request produces one trace: team, key, route, policy, requested and serving model, provider, status, every attempt, tokens, ₹ cost, total latency, time to first byte, gateway overhead, cache result, fallback, the registry prompt used, what PII was redacted, and the redacted request and response. Rejected requests (429s, blocked topics) are traced too.
@@ -227,7 +254,7 @@ The brief's automated tests call these, so they must be kept exactly.
 | M5 | Guardrails: PII redaction (phone, email, Aadhaar, PAN), blocked topics, JSON-schema validation with one repair retry | Built. Passes its tests on the mock providers: the four PII patterns in messages, tool results and tool-call arguments; blocked topics by keyword and word list; schema validation, one repair, 422 when unrepairable. The model-based topic judge needs a real provider and has not been run from this repository |
 | M6 | Prompt registry and evals: versioned prompts, eval datasets, v1 vs v2 across 2 models, promote without deploy | Built. Passes its tests on the mock providers: immutable versions, variables, promotion picked up without a restart, an eval run of 2 versions × 2 models end to end with accuracy, latency and cost per cell. Accuracy on mocks is meaningless; a run on real models has not been done from this repository. There is no UI yet, only the admin API |
 | M7 | Observability: a trace per request (route, provider, tokens, ₹, latency, cache hit, fallback); dashboard with p50/p95 latency, error rate and spend by team | Built. Passes its tests on the mock providers: every request, stream, cache hit and rejection becomes a trace through the queue; a crashed worker's traces are recovered; redelivery stores once; a dead queue never fails a request. The dashboard is an API (`/admin/api/overview`) with no UI yet |
-| M8 | Reference agent: refund agent with tools on a mock orders database, traces visible | Not started |
+| M8 | Reference agent: refund agent with tools on a mock orders database, traces visible | Built. Passes its tests on the mock providers: the refund policy for all eight seeded orders, idempotent refunds, and the agent loop through the gateway with its traces grouped by session. The mock model takes a single tool step; a multi-step conversation on a real model has not been run from this repository |
 | G1 | Admin UI for teams, keys, budgets and policies | Not started |
 | G2 | Load test: 50 concurrent streams, gateway overhead p95 under 50 ms | Not started |
 | G3 | Shadow traffic to a candidate model with a comparison report | Not started |
@@ -239,7 +266,10 @@ The brief's automated tests call these, so they must be kept exactly.
 config/
   models.json      the model catalog: provider, tier, price, per-model parameters
 tomato/
-  seed.py          demo prompts and an eval dataset, inserted once
+  seed.py          demo prompts, an eval dataset, mock orders and a demo team, inserted once
+  agent/
+    app.py         the refund agent: an OpenAI SDK client of the gateway, in a tool loop
+    tools.py       its tools over the mock orders database; the refund policy lives here
   control/app.py   the control plane: admin API for prompts, datasets and evals
   workers/
     eval_runner.py claims queued eval runs and executes them through the gateway

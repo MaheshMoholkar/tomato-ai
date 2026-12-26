@@ -154,3 +154,26 @@ CREATE TABLE IF NOT EXISTS semantic_cache (
 -- Exact nearest-neighbour search inside one (team, scope, guard) partition. Partitions are
 -- small, so a btree to find the partition beats an approximate index that ignores the filter.
 CREATE INDEX IF NOT EXISTS semantic_cache_partition ON semantic_cache (team_id, scope, guard);
+
+-- ---------- mock orders database for the reference agent ----------
+CREATE TABLE IF NOT EXISTS orders (
+    id             text PRIMARY KEY,
+    customer_name  text NOT NULL,
+    customer_phone text NOT NULL,
+    restaurant     text NOT NULL,
+    items          text NOT NULL,
+    amount_inr     numeric NOT NULL,
+    status         text NOT NULL,                   -- delivered | cancelled | in_transit
+    issue          text,                            -- what the delivery partner / restaurant logged
+    delivered_late_min integer NOT NULL DEFAULT 0,
+    placed_at      timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS refunds (
+    id         bigserial PRIMARY KEY,
+    order_id   text NOT NULL UNIQUE REFERENCES orders(id), -- UNIQUE makes refunds idempotent
+    amount_inr numeric NOT NULL,
+    reason     text NOT NULL,
+    status     text NOT NULL DEFAULT 'issued',      -- issued | escalated
+    created_at timestamptz NOT NULL DEFAULT now()
+);
