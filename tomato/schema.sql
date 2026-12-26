@@ -137,6 +137,16 @@ CREATE INDEX IF NOT EXISTS traces_ts ON traces (ts DESC);
 CREATE INDEX IF NOT EXISTS traces_team_ts ON traces (team_id, ts DESC);
 CREATE INDEX IF NOT EXISTS traces_session ON traces (session_id) WHERE session_id IS NOT NULL;
 
+-- One vote per request, sent by the calling app (thumbs up / down from its user).
+-- Kept apart from traces because a vote can arrive before the async trace is written.
+CREATE TABLE IF NOT EXISTS feedback (
+    trace_id text PRIMARY KEY,
+    team_id  uuid NOT NULL,
+    score    smallint NOT NULL,                     -- +1 or -1
+    comment  text,
+    ts       timestamptz NOT NULL DEFAULT now()
+);
+
 -- ---------- semantic cache ----------
 CREATE TABLE IF NOT EXISTS semantic_cache (
     id         bigserial PRIMARY KEY,

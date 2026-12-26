@@ -2,6 +2,7 @@
 import json
 from types import SimpleNamespace
 
+from tomato.auth import KeyContext
 from tomato.catalog import MODELS
 from tomato.config import settings
 from tomato.gateway import guardrails, resilience, router
@@ -216,15 +217,56 @@ def test_which_failures_are_retried_on_the_same_provider():
 
 
 # --------------------------------------------------------------- router
+def key(**overrides) -> KeyContext:
+    base = dict(key_id="k", team_id="t", team_name="t", rpm=None, budget_inr=None, token_budget=None,
+                blocked_topics=[], default_policy="cheapest", cache_enabled=True, cache_threshold=0.9,
+                cache_ttl_s=60, shadow_model=None, shadow_rate=0, ab_model_a=None, ab_model_b=None, ab_percent_b=0)
+    return KeyContext(**{**base, **overrides})
+
+
 REAL = {"openrouter", "anthropic"}
 
 
 def test_policies_pick_different_models():
-    cheapest = router.plan("cheapest", "auto", REAL)
-    quality = router.plan("quality", "auto", REAL)
+    cheapest, _ = router.plan(key(), "cheapest", "auto", REAL)
+    quality, _ = router.plan(key(), "quality", "auto", REAL)
     assert cheapest[0].input_usd + cheapest[0].output_usd == min(
         m.input_usd + m.output_usd for m in MODELS.values() if m.provider in REAL)
     assert quality[0].quality == max(m.quality for m in MODELS.values() if m.provider in REAL)
+
+
+def test_mocks_never_win_policy_routing_next_to_a_real_provider():
+    everything = REAL | {"mock-a", "mock-b"}
+    for policy in ("cheapest", "fastest", "quality"):
+        assert not any(m.provider.startswith("mock") for m in router.plan(key(), policy, "auto", everything)[0])
+    assert router.plan(key(), "cheapest", "mock-small", everything)[0][0].id == "mock-small"   # still reachable by name
+
+
+def test_fallback_chain_switches_provider_first():
+    for policy in ("cheapest", "fastest", "quality"):
+        chain, _ = router.plan(key(), policy, "auto", REAL)
+        assert chain[0].provider != chain[1].provider
+
+
+def test_named_model_falls_back_to_same_tier_on_other_provider():
+    chain, _ = router.plan(key(), "cheapest", "claude-sonnet-5", REAL)
+    assert chain[0].id == "claude-sonnet-5"
+    assert chain[1].provider == "openrouter" and chain[1].tier == "large"
+
+
+def test_fastest_follows_measured_latency():
+    slow = router.plan(key(), "fastest", "auto", REAL)[0][0]
+    for _ in range(30):
+        router.observe_latency(slow.id, 9000)           # that model just got slow
+    assert router.plan(key(), "fastest", "auto", REAL)[0][0].id != slow.id
+    router._latency_ms.clear()
+
+
+def test_ab_routing_is_sticky_and_splits():
+    k = key(ab_model_a="mock-small", ab_model_b="mock-large", ab_percent_b=50)
+    arms = {router.plan(k, "cheapest", "auto", {"mock-a", "mock-b"}, sticky=f"s{i}")[1] for i in range(40)}
+    assert arms == {"A", "B"}
+    assert len({router.plan(k, "cheapest", "auto", {"mock-a", "mock-b"}, sticky="same")[1] for _ in range(5)}) == 1
 
 
 def test_unknown_policy_names_mean_cheapest():
@@ -232,35 +274,8 @@ def test_unknown_policy_names_mean_cheapest():
     assert router.normalize_policy("Best-Quality") == "quality" and router.normalize_policy("latency") == "fastest"
 
 
-def test_mocks_never_win_policy_routing_next_to_a_real_provider():
-    everything = REAL | {"mock-a", "mock-b"}
-    for policy in ("cheapest", "fastest", "quality"):
-        assert not any(m.provider.startswith("mock") for m in router.plan(policy, "auto", everything))
-    assert router.plan("cheapest", "mock-small", everything)[0].id == "mock-small"   # still reachable by name
-
-
-def test_fallback_chain_switches_provider_first():
-    for policy in ("cheapest", "fastest", "quality"):
-        chain = router.plan(policy, "auto", REAL)
-        assert chain[0].provider != chain[1].provider
-
-
-def test_named_model_falls_back_to_same_tier_on_other_provider():
-    chain = router.plan("cheapest", "claude-sonnet-5", REAL)
-    assert chain[0].id == "claude-sonnet-5"
-    assert chain[1].provider == "openrouter" and chain[1].tier == "large"
-
-
-def test_fastest_follows_measured_latency():
-    slow = router.plan("fastest", "auto", REAL)[0]
-    for _ in range(30):
-        router.observe_latency(slow.id, 9000)           # that model just got slow
-    assert router.plan("fastest", "auto", REAL)[0].id != slow.id
-    router._latency_ms.clear()
-
-
 def test_no_configured_provider_means_no_candidates():
-    assert router.plan("cheapest", "auto", set()) == []
+    assert router.plan(key(), "cheapest", "auto", set()) == ([], None)
 
 
 # ---------------------------------------------------------- cache guard

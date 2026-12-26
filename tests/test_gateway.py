@@ -717,6 +717,50 @@ async def test_tracing_never_fails_or_blocks_a_request(client, team, monkeypatch
     assert reply.status_code == 200
 
 
+# ------------------------------------------------- G3 shadow, bonus A/B
+async def _drain_traces():
+    await tracing.drain()
+    await tracing.drain()            # a shadow call is a background task that emits another one
+    await trace_worker.ensure_group()
+    while await trace_worker.process_batch("test", block_ms=50):
+        pass
+
+
+async def test_shadow_traffic_copies_the_request_to_a_candidate(client, team):
+    headers = await team()
+    await db.pool().execute(
+        """UPDATE teams SET shadow_model = 'mock-large', shadow_rate = 1
+           WHERE id = (SELECT team_id FROM api_keys ORDER BY created_at DESC LIMIT 1)""")
+    reply = await client.post(URL, json=ask("compare the candidate on this"), headers=headers)
+    assert reply.headers["x-tomato-model"] == "mock-small"          # the caller is served by the live model
+    await _drain_traces()
+    shadow = await db.pool().fetchrow("SELECT * FROM traces WHERE shadow_of = $1", reply.json()["id"])
+    assert shadow["model"] == "mock-large" and shadow["status"] == 200 and "mock-b" in shadow["response"]
+
+
+async def test_ab_split_is_recorded_per_arm(client, team):
+    headers = await team()
+    await db.pool().execute(
+        """UPDATE teams SET ab_model_a = 'mock-small', ab_model_b = 'mock-large', ab_percent_b = 50
+           WHERE id = (SELECT team_id FROM api_keys ORDER BY created_at DESC LIMIT 1)""")
+    seen = {}
+    for i in range(24):
+        reply = await client.post(URL, json=ask(f"ab request {i}"), headers={**headers, "X-Tomato-Session": f"s{i}"})
+        seen.setdefault(reply.headers["x-tomato-variant"], set()).add(reply.headers["x-tomato-model"])
+    assert seen == {"A": {"mock-small"}, "B": {"mock-large"}}
+
+
+async def test_feedback_is_stored_per_request_and_can_be_changed(client, team):
+    headers = await team()
+    done = (await client.post(URL, json=ask("rate this answer"), headers=headers)).json()
+    assert (await client.post("/v1/feedback", json={"id": done["id"], "score": 1}, headers=headers)).json() == {"id": done["id"], "score": 1}
+    await client.post("/v1/feedback", json={"id": done["id"], "score": "down", "comment": "wrong"}, headers=headers)
+    row = await db.pool().fetchrow("SELECT score, comment FROM feedback WHERE trace_id = $1", done["id"])
+    assert (row["score"], row["comment"]) == (-1, "wrong")
+    assert (await client.post("/v1/feedback", json={"id": done["id"]}, headers=headers)).status_code == 400
+    assert (await client.post("/v1/feedback", json={"id": done["id"], "score": 1})).status_code == 401
+
+
 # ------------------------------------------------------ keys and teams
 async def test_keys_are_stored_hashed_and_revocation_works(client, team):
     headers = await team()

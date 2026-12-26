@@ -207,3 +207,51 @@ async def test_dashboard_reports_latency_errors_and_spend_by_team(client, contro
     detail = (await control.get(f"/admin/api/traces/{listed[0]['id']}")).json()
     assert detail["team"] == context.team_name and "attempts" in detail
     assert (await control.get("/admin/api/traces/chatcmpl-nope")).status_code == 404
+
+
+# --------------------------------------------------------- experiments
+async def store_traces():
+    await tracing.drain()
+    await tracing.drain()            # a shadow call is a background task that emits another one
+    await trace_worker.ensure_group()
+    while await trace_worker.process_batch("test", block_ms=50):
+        pass
+
+
+async def test_shadow_report_pairs_live_and_candidate_answers(client, control, team):
+    headers = await team()
+    context = await auth.lookup(headers["Authorization"].removeprefix("Bearer "))
+    await db.pool().execute("UPDATE teams SET shadow_model = 'mock-large', shadow_rate = 1 WHERE id = $1::uuid", context.team_id)
+    auth.forget_cache()
+    replies = [await client.post(URL, json=ask(f"shadow this request {i}"), headers=headers) for i in range(3)]
+    await store_traces()
+
+    report = (await control.get("/admin/api/shadow")).json()
+    mine = [s for s in report["samples"] if s["trace_id"] in {r.json()["id"] for r in replies}]
+    assert len(mine) == 3 and {(s["live_model"], s["shadow_model"]) for s in mine} == {("mock-small", "mock-large")}
+    assert all(0 < s["similarity"] < 1 for s in mine)                 # the two mocks sign their answers differently
+    group = next(g for g in report["summary"] if (g["live_model"], g["shadow_model"]) == ("mock-small", "mock-large"))
+    assert group["pairs"] >= 3 and group["shadow_cost_inr"] > group["live_cost_inr"]
+    # The caller is billed for the live answer only: the shadow call is the platform's experiment.
+    usage = (await client.get("/v1/usage", headers=headers)).json()
+    assert abs(usage["spent_inr"] - sum(float(r.headers["x-tomato-cost-inr"]) for r in replies)) < 1e-9
+
+
+async def test_ab_report_gives_online_metrics_and_votes_per_arm(client, control, team):
+    headers = await team()
+    context = await auth.lookup(headers["Authorization"].removeprefix("Bearer "))
+    await db.pool().execute(
+        "UPDATE teams SET ab_model_a = 'mock-small', ab_model_b = 'mock-large', ab_percent_b = 50 WHERE id = $1::uuid", context.team_id)
+    auth.forget_cache()
+    for i in range(24):
+        reply = await client.post(URL, json=ask(f"ab report request {i}"), headers={**headers, "X-Tomato-Session": f"s{i}"})
+        score = 1 if reply.headers["x-tomato-variant"] == "B" else -1
+        await client.post("/v1/feedback", json={"id": reply.json()["id"], "score": score}, headers=headers)
+    await store_traces()
+
+    arms = {row["variant"]: row for row in (await control.get("/admin/api/ab")).json() if row["team"] == context.team_name}
+    assert set(arms) == {"A", "B"} and arms["A"]["requests"] + arms["B"]["requests"] == 24
+    assert (arms["A"]["model"], arms["B"]["model"]) == ("mock-small", "mock-large")
+    assert float(arms["A"]["liked_pct"]) == 0.0 and float(arms["B"]["liked_pct"]) == 100.0
+    assert arms["A"]["votes"] == arms["A"]["requests"] and arms["A"]["p95_ms"] is not None
+

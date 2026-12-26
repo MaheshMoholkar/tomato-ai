@@ -7,6 +7,7 @@ teams, keys, budgets and routing policies. It is never on the path of an LLM
 request: if this service is down, the gateway keeps serving with the
 configuration it has. The two only meet in Postgres and Redis.
 """
+import difflib
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, HTTPException, Request
@@ -242,6 +243,60 @@ async def get_trace(trace_id: str):
     if row is None:
         raise HTTPException(404, "trace not found (the trace worker may not have written it yet)")
     return dict(row)
+
+
+# -------------------------------------------------------- experiments -----
+
+@app.get("/admin/api/shadow", dependencies=[Depends(admin)])
+async def shadow_report():
+    """G3: live model vs shadow candidate, on the same real requests."""
+    pairs = rows(await db.pool().fetch(
+        """SELECT live.model AS live_model, shadow.model AS shadow_model,
+                  live.latency_ms AS live_ms, shadow.latency_ms AS shadow_ms,
+                  live.cost_inr AS live_cost, shadow.cost_inr AS shadow_cost,
+                  live.response AS live_response, shadow.response AS shadow_response,
+                  shadow.status AS shadow_status, live.id AS trace_id
+           FROM traces shadow JOIN traces live ON live.id = shadow.shadow_of
+           ORDER BY shadow.ts DESC LIMIT 300"""))
+    groups: dict[tuple, list] = {}
+    for pair in pairs:
+        # A cheap text-overlap score (0..1). It shows how often the candidate says
+        # roughly the same thing; it is a signal for a human, not a quality verdict.
+        pair["similarity"] = round(difflib.SequenceMatcher(
+            None, pair["live_response"] or "", pair["shadow_response"] or "").ratio(), 3)
+        groups.setdefault((pair["live_model"], pair["shadow_model"]), []).append(pair)
+    summary = []
+    for (live_model, shadow_model), items in groups.items():
+        ok = [p for p in items if p["shadow_status"] == 200]
+        n = len(ok) or 1
+        summary.append({
+            "live_model": live_model, "shadow_model": shadow_model, "pairs": len(items),
+            "shadow_errors": len(items) - len(ok),
+            "live_avg_ms": round(sum(p["live_ms"] for p in ok) / n, 1),
+            "shadow_avg_ms": round(sum(p["shadow_ms"] for p in ok) / n, 1),
+            "live_cost_inr": round(sum(float(p["live_cost"]) for p in ok), 5),
+            "shadow_cost_inr": round(sum(float(p["shadow_cost"]) for p in ok), 5),
+            "avg_similarity": round(sum(p["similarity"] for p in ok) / n, 3),
+        })
+    return {"summary": summary, "samples": pairs[:20]}
+
+
+@app.get("/admin/api/ab", dependencies=[Depends(admin)])
+async def ab_report(hours: float = 24):
+    """Bonus: online metrics per A/B arm."""
+    return rows(await db.pool().fetch(
+        """SELECT t.name AS team, tr.variant, tr.model, count(*) AS requests,
+                  round(100.0 * count(*) FILTER (WHERE tr.status >= 400) / count(*), 1) AS error_pct,
+                  round((percentile_cont(0.5) WITHIN GROUP (ORDER BY tr.latency_ms))::numeric, 1) AS p50_ms,
+                  round((percentile_cont(0.95) WITHIN GROUP (ORDER BY tr.latency_ms))::numeric, 1) AS p95_ms,
+                  round(avg(tr.cost_inr), 5) AS avg_cost_inr,
+                  round(avg(tr.completion_tokens), 0) AS avg_output_tokens,
+                  count(f.trace_id) AS votes,
+                  round(100.0 * count(*) FILTER (WHERE f.score > 0) / NULLIF(count(f.trace_id), 0), 1) AS liked_pct
+           FROM traces tr JOIN teams t ON t.id = tr.team_id
+           LEFT JOIN feedback f ON f.trace_id = tr.id AND f.team_id = tr.team_id
+           WHERE tr.variant IS NOT NULL AND tr.shadow_of IS NULL AND tr.ts > now() - make_interval(secs => $1)
+           GROUP BY t.name, tr.variant, tr.model ORDER BY t.name, tr.variant""", hours * 3600))
 
 
 # ------------------------------------------------------ reference app -----

@@ -144,6 +144,14 @@ The threshold (`cache_threshold`), lifetime (`cache_ttl_s`) and an on/off switch
 
 **JSON-schema output.** With `response_format: {"type": "json_schema", ...}` the schema is added to the prompt, the answer is validated, and on failure the model gets one repair attempt with the validation errors. Still invalid is a 422 `schema_validation_failed`, never bad data. A streamed request with a schema is buffered, validated, then replayed as a stream. An unusable schema is rejected with a 400 before any model call.
 
+## Experiments: shadow traffic and A/B routing
+
+**Shadow traffic (G3).** A team can name a candidate model and a rate. After a request has been answered, a copy goes to the candidate in the background. The caller never waits for it, never sees its answer and is not billed for it. The result is stored as its own trace linked to the real one, and `GET /admin/api/shadow` compares the two on the same real requests: latency, cost and a text-overlap score.
+
+**A/B routing.** A team can split its `auto` traffic between two models by percentage. The arm is chosen by hashing the session id (or the key), so one conversation never flips models. The arm is in `X-Tomato-Variant` and on the trace. `POST /v1/feedback {"id": "<completion id>", "score": 1 | -1}` records what the app's user thought, and `GET /admin/api/ab` reports error rate, p50 and p95 latency, cost, output length and liked percentage per arm.
+
+Both are per-team settings in the `teams` table (`shadow_model`, `shadow_rate`, `ab_model_a`, `ab_model_b`, `ab_percent_b`).
+
 ## The refund agent
 
 The reference app is an ordinary customer of the platform. It holds no provider keys and does not know which model answers: it uses the stock OpenAI SDK with its base URL set to the gateway, sends `"model": "auto"`, and takes its system prompt from the prompt registry (`refund-agent`). Its team's policy is `quality`.
@@ -257,7 +265,9 @@ The brief's automated tests call these, so they must be kept exactly.
 | M8 | Reference agent: refund agent with tools on a mock orders database, traces visible | Built. Passes its tests on the mock providers: the refund policy for all eight seeded orders, idempotent refunds, and the agent loop through the gateway with its traces grouped by session. The mock model takes a single tool step; a multi-step conversation on a real model has not been run from this repository |
 | G1 | Admin UI for teams, keys, budgets and policies | Not started |
 | G2 | Load test: 50 concurrent streams, gateway overhead p95 under 50 ms | Not started |
-| G3 | Shadow traffic to a candidate model with a comparison report | Not started |
+| G3 | Shadow traffic to a candidate model with a comparison report | Built. Passes its tests on the mock providers: the copy runs after the response, is stored as its own trace linked to the real one, and the report compares latency, cost and text overlap. Not yet run against real providers from this repository |
+| Bonus | A/B routing with online metrics | Built. Passes its tests on the mock providers: a sticky split of `auto` traffic between two models, with error rate, latency, cost and user votes per arm. Not yet run against real providers from this repository |
+| Bonus | PII detection for Hindi text | Built with M5: Devanagari digits and emails inside Hindi text are redacted. Unit-tested |
 | | Deployment (live link) | Not started |
 
 ## Layout

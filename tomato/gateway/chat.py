@@ -4,7 +4,7 @@ Read `_handle()` first. It is the whole request pipeline in order:
 
     authenticate -> rate limit & budget -> prompt registry -> PII redaction
     -> blocked topics -> route -> cache lookup -> provider call (with fallback)
-    -> schema check -> account usage -> respond -> [trace, cache write]
+    -> schema check -> account usage -> respond -> [trace, cache write, shadow]
 
 Everything in square brackets happens after the caller has its answer.
 """
@@ -12,6 +12,7 @@ import asyncio
 import copy
 import hashlib
 import json
+import random
 import re
 import time
 import uuid
@@ -20,7 +21,7 @@ from dataclasses import dataclass, field
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from tomato import auth
+from tomato import auth, db
 from tomato.auth import KeyContext
 from tomato.catalog import MODELS, ModelInfo
 from tomato.config import settings
@@ -48,6 +49,7 @@ class Ctx:
     stream: bool = False
     session_id: str | None = None
     prompt_ref: str | None = None
+    variant: str | None = None
     cache: str = "bypass"
     attempts: list = field(default_factory=list)
     provider: str | None = None
@@ -228,6 +230,8 @@ def _headers(ctx: Ctx) -> dict:
         headers["X-Tomato-Prompt"] = ctx.prompt_ref   # name@version of the registry prompt that was applied
     if ctx.repaired:
         headers["X-Tomato-Schema-Repaired"] = "true"
+    if ctx.variant:
+        headers["X-Tomato-Variant"] = ctx.variant
     if ctx.similarity is not None:
         # Shown on misses too: the best similarity found, so a threshold can be tuned from real traffic.
         headers["X-Tomato-Cache-Similarity"] = f"{ctx.similarity:.4f}"
@@ -282,6 +286,7 @@ def _emit(ctx: Ctx) -> None:
         "overhead_ms": ctx.overhead_ms,
         "session_id": ctx.session_id,
         "prompt_ref": ctx.prompt_ref,
+        "variant": ctx.variant,
         "pii": ctx.pii,
         "request": ctx.request_log,
         "response": _truncate(guardrails.redact(ctx.response_text)[0], 8000),
@@ -364,6 +369,42 @@ async def _store_in_cache(key: KeyContext, found, response: dict, model_id: str)
         task.add_done_callback(tracing._background.discard)
 
 
+def _shadow(ctx: Ctx, key: KeyContext, body: dict) -> None:
+    """G3: send a copy of this request to a candidate model, after the fact.
+    The caller never waits for it and never sees its answer; the result is
+    stored as its own trace, linked to the real one, for comparison."""
+    candidate = MODELS.get(key.shadow_model or "")
+    if candidate is None or candidate.provider not in PROVIDERS or candidate.id == ctx.model:
+        return
+    if ctx.cache.startswith("hit") or ctx.status != 200 or random.random() >= key.shadow_rate:
+        return
+
+    async def run() -> None:
+        started = time.perf_counter()
+        trace = {
+            "id": "shadow-" + uuid.uuid4().hex[:24], "ts": time.time(), "team_id": key.team_id,
+            "key_id": key.key_id, "route": ctx.route, "policy": "shadow", "requested_model": candidate.id,
+            "provider": candidate.provider, "model": candidate.id, "status": 200, "stream": False,
+            "cache": "bypass", "shadow_of": ctx.trace_id, "session_id": ctx.session_id,
+            "request": ctx.request_log,
+        }
+        try:
+            response = await PROVIDERS[candidate.provider].complete(candidate, {**body, "stream": False})
+            usage = response.get("usage") or {}
+            message = response["choices"][0]["message"]
+            trace.update(
+                prompt_tokens=usage.get("prompt_tokens", 0), completion_tokens=usage.get("completion_tokens", 0),
+                cost_inr=candidate.cost_inr(usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0)),
+                response=_truncate(guardrails.redact(message.get("content") or json.dumps(message.get("tool_calls")))[0], 8000),
+            )
+        except ProviderError as error:
+            trace.update(status=error.status or 504, error=error.message[:300])
+        trace["latency_ms"] = (time.perf_counter() - started) * 1000
+        tracing.emit(trace)
+
+    tracing.run_in_background(run())
+
+
 def _sse(payload: dict) -> str:
     """One Server-Sent Event: the line 'data: <json>' followed by a blank line."""
     return f"data: {json.dumps(payload)}\n\n"
@@ -441,7 +482,9 @@ async def _handle(request: Request, ctx: Ctx):
 
     # 2. Routing: policy -> ordered candidates. The tail of the list is the fallback chain.
     #    Pure computation, done first so the budget hold can be priced at the planned model.
-    candidates = routing.plan(ctx.policy, body.get("model"), set(PROVIDERS))
+    candidates, ctx.variant = routing.plan(
+        key, ctx.policy, body.get("model"), set(PROVIDERS), sticky=ctx.session_id or key.key_id
+    )
     if headers.get("x-tomato-no-fallback"):
         candidates = candidates[:1]
     if not candidates:
@@ -559,6 +602,7 @@ async def _handle(request: Request, ctx: Ctx):
         await _store_in_cache(key, found, response, candidate.id)
     ctx.overhead_ms = max(0.0, ctx.elapsed_ms() - ctx.upstream_ms)
     _emit(ctx)
+    _shadow(ctx, key, body)
 
     if ctx.stream:
         return StreamingResponse(_as_stream(response, include_usage), media_type="text/event-stream", headers=_headers(ctx))
@@ -653,6 +697,7 @@ async def _stream(ctx: Ctx, key: KeyContext, body: dict, candidates, chaos, foun
             }
             await _store_in_cache(key, found, stored, candidate.id)
         _emit(ctx)
+        _shadow(ctx, key, body)
 
     async def generate():
         try:
@@ -680,6 +725,27 @@ async def _stream(ctx: Ctx, key: KeyContext, body: dict, candidates, chaos, foun
     return StreamingResponse(generate(), media_type="text/event-stream", headers={
         **_headers(ctx), "Cache-Control": "no-cache", "X-Accel-Buffering": "no",
     })
+
+
+@router.post("/v1/feedback")
+async def feedback(request: Request):
+    """Record whether an answer was good: {"id": "<completion id>", "score": 1 | -1}.
+    This is the "online metric" for A/B routing: the only signal about quality
+    that comes from real users instead of an offline dataset."""
+    key = await _authenticate(request)
+    body = await _read_body(request)
+    if not isinstance(body, dict):
+        body = {}
+    trace_id = str(body.get("id") or body.get("trace_id") or "")
+    score = {"up": 1, "down": -1, "1": 1, "-1": -1}.get(str(body.get("score")).lower())
+    if not trace_id or score is None:
+        raise GatewayError(400, "Send {\"id\": \"<completion id>\", \"score\": 1 or -1}.",
+                           "invalid_request_error", "invalid_feedback")
+    await db.pool().execute(
+        """INSERT INTO feedback (trace_id, team_id, score, comment) VALUES ($1, $2, $3, $4)
+           ON CONFLICT (trace_id) DO UPDATE SET score = EXCLUDED.score, comment = EXCLUDED.comment, ts = now()""",
+        trace_id[:80], key.team_id, score, (str(body["comment"])[:500] if body.get("comment") else None))
+    return {"id": trace_id, "score": score}
 
 
 @router.get("/v1/usage")

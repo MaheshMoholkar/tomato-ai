@@ -125,6 +125,9 @@ Each row is a decision that could reasonably have gone the other way.
 | Trace delivery | At-least-once queue + idempotent insert | Traces are dropped if the worker is down long enough to fill the stream cap | The gateway must never block on, or fail because of, telemetry |
 | Trace store | Postgres | Query speed at very large volume | One database to run; fine at this scale; swap later behind the same queue |
 | Eval job queue | A Postgres table, polled | Sub-second pickup | No extra moving part; `SKIP LOCKED` makes it safe |
+| Shadow traffic | Sent after the response, as a background task, billed to nobody | A guaranteed sample (a shadow call is dropped if the process dies) | The caller's latency and bill must not depend on an experiment |
+| A/B assignment | Hash of the session id, falling back to the key | Per-request randomisation | A conversation stays on one model |
+| Feedback | Its own table, keyed by trace id | One row per request | A vote can arrive before the asynchronous trace is written |
 | Refund policy | In the agent's tools, re-checked inside `issue_refund` | Flexibility to change policy by editing a prompt | The model proposes, the tool decides: a manipulated model cannot exceed the policy |
 | Refund idempotency | `UNIQUE (order_id)` on refunds with `ON CONFLICT DO NOTHING` | More than one refund per order | A retried tool call cannot pay twice |
 | Prompt versions | Immutable rows; "promote" moves one pointer | Editing a prompt in place | An eval result stays reproducible, and a rollback is the same one-row update as a promotion |
